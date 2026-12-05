@@ -170,6 +170,7 @@ describe("FeedRefreshService article identity by canonical URL", () => {
           rssWithItems([
             { title: "Same first", link: "https://example.com/same", guid: "same-a" },
             { title: "Same second", link: "https://example.com/same", guid: "same-b" },
+            { title: "Same second", link: "https://example.com/same", guid: "same-c" },
             { title: "Unrelated", link: "https://example.com/unrelated", guid: "unrelated" }
           ])
         ),
@@ -179,9 +180,10 @@ describe("FeedRefreshService article identity by canonical URL", () => {
 
       const result = await service.addFeed({ feedUrl: "https://example.com/feed.xml" });
 
-      expect(result.articlesSeen).toBe(3);
+      expect(result.articlesSeen).toBe(4);
       expect(result.articlesCreated).toBe(2);
-      expect(result.articlesUpdated).toBe(1);
+      expect(result.articlesUpdated).toBe(2);
+      expect(result.effectiveContentChangedArticleIds).toEqual(result.articleIds);
       expect(result.articleIds).toHaveLength(2);
       expect(articleCountForFeed(db, result.feed.id)).toBe(2);
       const same = articles.findByFeedIdAndCanonicalUrl(

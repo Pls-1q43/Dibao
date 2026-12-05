@@ -349,7 +349,8 @@ test("desktop focus reading centers articles, collapses the sidebar, and restore
 
   try {
     await loginDesktop(page);
-    await page.getByRole("link", { name: "最新", exact: true }).click();
+    await page.goto("/?view=latest");
+    await expect(page.getByRole("heading", { level: 1, name: "最新文章" })).toBeVisible();
     const list = page.getByTestId("article-list-scroll-container");
     await expect(list).toBeVisible();
     const firstFixtureRow = page.locator(`article[data-article-id^="${feedId}-"]`).first();
@@ -384,11 +385,14 @@ test("desktop focus reading centers articles, collapses the sidebar, and restore
     const scrollBeforeReading = await list.evaluate((element) => element.scrollTop);
     expect(scrollBeforeReading).toBeGreaterThan(0);
     const openedId = await rowToOpen.getAttribute("data-article-id");
-    await rowToOpen.getByRole("link").first().click();
+    const originLink = rowToOpen.getByRole("link").first();
+    await originLink.focus();
+    await page.keyboard.press("Enter");
     await expect(list).toBeHidden();
 
     const reader = page.getByTestId("reader-scroll-container");
     await expect(reader).toBeVisible();
+    await expect(page.locator("#reader-title")).toBeFocused();
     const openedTitle = (await page.locator("#reader-title").textContent())?.trim() ?? "";
     const readerArticle = page.locator("article[data-reader-theme]");
     await expect(readerArticle).toBeVisible();
@@ -415,8 +419,20 @@ test("desktop focus reading centers articles, collapses the sidebar, and restore
 
     await page.getByRole("button", { name: "返回列表" }).click();
     await expect(list).toBeVisible();
-    await expect(page.locator(`article[data-article-id="${openedId}"]`)).toBeVisible();
+    const restoredRow = page.locator(`article[data-article-id="${openedId}"]`);
+    await expect(restoredRow).toBeVisible();
+    await expect(restoredRow.getByRole("link").first()).toBeFocused();
     await expect.poll(() => list.evaluate((element) => element.scrollTop)).toBe(scrollBeforeReading);
+
+    await page.setViewportSize({ width: 950, height: 800 });
+    await restoredRow.getByRole("link").first().press("Enter");
+    await expect(nextArticle).toBeVisible();
+    await expect(nextArticle).toBeEnabled();
+    await nextArticle.press("Enter");
+    await expect(page.locator("#reader-title")).not.toHaveText(openedTitle);
+    await page.getByRole("button", { name: "返回列表" }).click();
+    await expect(restoredRow.getByRole("link").first()).toBeFocused();
+    await page.setViewportSize({ width: 1280, height: 800 });
 
     await list.evaluate((element) => {
       element.scrollTop = 0;

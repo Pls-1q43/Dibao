@@ -2342,7 +2342,23 @@
   right: var(--space-4);
 }
 
-@media (max-width: 1099px) {
+@media (768px <= width < 1100px) {
+  .readerNavOverlay {
+    position: static;
+    display: flex;
+    justify-content: center;
+    gap: var(--space-3);
+    height: auto;
+    padding-top: var(--space-4);
+  }
+
+  .readerNavButton {
+    position: static;
+    box-shadow: none;
+  }
+}
+
+@media (width < 768px) {
   .readerNavOverlay {
     display: none;
   }

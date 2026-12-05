@@ -2505,7 +2505,7 @@ export function ArticleDetailPanel(props: {
                 </button>
               ) : null}
             </div>
-            <h2 id="reader-title">{props.article.title}</h2>
+            <h2 id="reader-title" tabIndex={-1}>{props.article.title}</h2>
             <p>
               {t.reader.meta(
                 props.article.feedTitle,

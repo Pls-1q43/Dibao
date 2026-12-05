@@ -266,8 +266,12 @@ export class FeedRefreshService {
           records.push(record);
           continue;
         }
-        // Same-batch duplicates collapse to the last item so content work runs once.
-        records[existingIndex] = record;
+        // Use the final content but compare it with the state before this refresh,
+        // not an intermediate duplicate that may already have the same hash.
+        records[existingIndex] = {
+          ...record,
+          existingContentHash: records[existingIndex]!.existingContentHash
+        };
       }
       await delayImmediate();
     }
