@@ -95,8 +95,21 @@ test("desktop MVP self-host smoke flow", async ({ page }) => {
       element.dispatchEvent(new Event("scroll"));
     });
     await expect(page.getByRole("link", { name: /E2E Article Beta/ })).toBeVisible();
+    const listMetricsBeforeReading = await page.getByTestId("article-list-scroll-container").evaluate(
+      (element) => ({
+        clientHeight: element.clientHeight,
+        overflowY: window.getComputedStyle(element).overflowY,
+        scrollHeight: element.scrollHeight
+      })
+    );
+    expect(listMetricsBeforeReading.overflowY).toBe("auto");
+    expect(listMetricsBeforeReading.scrollHeight).toBeGreaterThan(
+      listMetricsBeforeReading.clientHeight
+    );
+
     await page.getByRole("link", { name: /E2E Article Beta/ }).click();
-    await expect(page.getByRole("link", { name: /E2E Article Beta/ })).toBeVisible();
+    await expect(page.getByTestId("article-list-scroll-container")).toBeHidden();
+    await expect(page.getByTestId("reader-scroll-container")).toBeVisible();
     await expect(page.getByRole("heading", { name: "E2E Article Beta" })).toBeVisible();
     await expect(page.getByText("当前视图正按照发布时间排序")).toBeVisible();
     await expect(readerExplainButtons(page)).toHaveCount(0);
@@ -119,7 +132,6 @@ test("desktop MVP self-host smoke flow", async ({ page }) => {
         documentClientHeight: document.documentElement.clientHeight,
         documentScrollHeight: document.documentElement.scrollHeight,
         feed: panelMetrics("feed-scroll-container"),
-        list: panelMetrics("article-list-scroll-container"),
         reader: panelMetrics("reader-scroll-container")
       };
     });
@@ -127,9 +139,7 @@ test("desktop MVP self-host smoke flow", async ({ page }) => {
       scrollMetrics.documentClientHeight + 4
     );
     expect(scrollMetrics.feed.overflowY).toBe("auto");
-    expect(scrollMetrics.list.overflowY).toBe("auto");
     expect(scrollMetrics.reader.overflowY).toBe("auto");
-    expect(scrollMetrics.list.scrollHeight).toBeGreaterThan(scrollMetrics.list.clientHeight);
     expect(scrollMetrics.reader.scrollHeight).toBeGreaterThan(scrollMetrics.reader.clientHeight);
 
     await page.getByTestId("reader-scroll-container").evaluate((element) => {
@@ -156,6 +166,10 @@ test("desktop MVP self-host smoke flow", async ({ page }) => {
     await expect(readerPanel.getByRole("button", { name: "移出稍后读" }).first()).toBeVisible();
     await readerPanel.getByRole("button", { name: "不再推荐类似文章" }).first().click();
     await expect(readerPanel.getByRole("button", { name: "已标记不感兴趣" }).first()).toBeVisible();
+
+    await page.getByRole("button", { name: "返回列表" }).click();
+    await expect(page.getByTestId("article-list-scroll-container")).toBeVisible();
+    await expect(page.getByTestId("reader-scroll-container")).toBeHidden();
 
     await page.getByTitle("只看未读").click();
     await page.getByRole("link", { name: "推荐" }).click();
@@ -205,6 +219,8 @@ test("desktop MVP self-host smoke flow", async ({ page }) => {
         .getByRole("button", { name: "移出稍后读" })
         .first()
     ).toBeVisible();
+    await page.getByRole("button", { name: "返回列表" }).click();
+    await expect(page.getByTestId("article-list-scroll-container")).toBeVisible();
     await page.getByTitle("只看未读").click();
     await expect(page.getByTitle("只看未读")).toHaveAttribute("aria-pressed", "true");
     await page.getByRole("button", { name: "清账" }).click();
@@ -301,6 +317,133 @@ test("desktop MVP self-host smoke flow", async ({ page }) => {
   } finally {
     await page.context().setOffline(false).catch(() => undefined);
     await fixture.close();
+  }
+});
+
+test("desktop focus reading centers articles, collapses the sidebar, and restores the list", async ({
+  page
+}) => {
+  const feedId = `e2e-focus-reading-${Date.now()}`;
+  const now = Date.now();
+  const db = new Database(e2eDatabasePath);
+  db.pragma("foreign_keys = ON");
+  new SqliteFeedRepository(db).upsert({
+    id: feedId,
+    title: "Focus Reading Feed",
+    feedUrl: `https://example.test/${feedId}`,
+    now
+  });
+  const articles = new SqliteArticleRepository(db);
+  for (let index = 0; index < 20; index += 1) {
+    articles.upsert({
+      id: `${feedId}-${index}`,
+      feedId,
+      title: `Focus article ${index}`,
+      url: `https://example.test/${feedId}/${index}`,
+      dedupeKey: `${feedId}-${index}`,
+      summary: "A row for the desktop focus-reading layout.",
+      publishedAt: now - index * 1000,
+      now
+    });
+  }
+
+  try {
+    await loginDesktop(page);
+    await page.getByRole("link", { name: "最新", exact: true }).click();
+    const list = page.getByTestId("article-list-scroll-container");
+    await expect(list).toBeVisible();
+    const firstFixtureRow = page.locator(`article[data-article-id^="${feedId}-"]`).first();
+    await expect(firstFixtureRow).toBeVisible();
+
+    const centeredList = await list.evaluate((element) => {
+      const rect = element.getBoundingClientRect();
+      return { left: rect.left, right: window.innerWidth - rect.right, width: rect.width };
+    });
+    expect(centeredList.left).toBeGreaterThan(80);
+    expect(centeredList.right).toBeGreaterThan(80);
+    expect(centeredList.width).toBeLessThanOrEqual(900);
+
+    const sidebar = page.getByTestId("app-sidebar");
+    const expandedWidth = await sidebar.evaluate(
+      (element) => element.getBoundingClientRect().width
+    );
+    expect(expandedWidth).toBeGreaterThan(150);
+    await page.getByTestId("sidebar-toggle").click();
+    await expect(page.locator("main")).toHaveAttribute("data-sidebar-collapsed", "true");
+    await expect
+      .poll(() => sidebar.evaluate((element) => element.getBoundingClientRect().width))
+      .toBeLessThan(100);
+    await page.screenshot({ path: "test-results/issue-23-sidebar-collapsed.png" });
+
+    await list.evaluate((element) => {
+      element.scrollTop = 240;
+      element.dispatchEvent(new Event("scroll"));
+    });
+    const rowToOpen = page.locator(`article[data-article-id^="${feedId}-"]`).nth(3);
+    await rowToOpen.scrollIntoViewIfNeeded();
+    const scrollBeforeReading = await list.evaluate((element) => element.scrollTop);
+    expect(scrollBeforeReading).toBeGreaterThan(0);
+    const openedId = await rowToOpen.getAttribute("data-article-id");
+    await rowToOpen.getByRole("link").first().click();
+    await expect(list).toBeHidden();
+
+    const reader = page.getByTestId("reader-scroll-container");
+    await expect(reader).toBeVisible();
+    const openedTitle = (await page.locator("#reader-title").textContent())?.trim() ?? "";
+    const readerArticle = page.locator("article[data-reader-theme]");
+    await expect(readerArticle).toBeVisible();
+    const centeredReader = await readerArticle.evaluate((element) => {
+      const rect = element.getBoundingClientRect();
+      return { left: rect.left, right: window.innerWidth - rect.right };
+    });
+    expect(centeredReader.left).toBeGreaterThan(100);
+    expect(centeredReader.right).toBeGreaterThan(100);
+    await page.screenshot({ path: "test-results/issue-23-focus-reading.png" });
+
+    const nextArticle = page.getByRole("button", { name: "下一篇" });
+    await expect(nextArticle).toBeEnabled();
+    await nextArticle.focus();
+    await page.keyboard.press("Enter");
+    await expect
+      .poll(async () => (await page.locator("#reader-title").textContent())?.trim())
+      .not.toBe(openedTitle);
+    await expect(page.getByRole("button", { name: "上一篇" })).toBeEnabled();
+    await page.getByRole("button", { name: "上一篇" }).click();
+    await expect
+      .poll(async () => (await page.locator("#reader-title").textContent())?.trim())
+      .toBe(openedTitle);
+
+    await page.getByRole("button", { name: "返回列表" }).click();
+    await expect(list).toBeVisible();
+    await expect(page.locator(`article[data-article-id="${openedId}"]`)).toBeVisible();
+    await expect.poll(() => list.evaluate((element) => element.scrollTop)).toBe(scrollBeforeReading);
+
+    await list.evaluate((element) => {
+      element.scrollTop = 0;
+      element.dispatchEvent(new Event("scroll"));
+    });
+    await page.locator("article[data-article-id]").first().getByRole("link").first().click();
+    await expect(page.getByRole("button", { name: "上一篇" })).toBeDisabled();
+    await page.getByRole("button", { name: "返回列表" }).click();
+
+    await list.evaluate((element) => {
+      element.scrollTop = element.scrollHeight;
+      element.dispatchEvent(new Event("scroll"));
+    });
+    await page.locator("article[data-article-id]").last().getByRole("link").first().click();
+    await expect(page.getByRole("button", { name: "下一篇" })).toBeDisabled();
+    await page.screenshot({ path: "test-results/issue-23-reader-last.png" });
+
+    await page.getByRole("link", { name: "搜索", exact: true }).click();
+    await page.getByRole("searchbox", { name: "关键词" }).fill("no-such-focus-reading-result");
+    await page.getByRole("button", { name: "搜索" }).click();
+    await expect(page.getByTestId("reader-scroll-container")).toBeHidden();
+    await expect(page.getByRole("button", { name: "上一篇" })).toHaveCount(0);
+    await expect(page.getByRole("button", { name: "下一篇" })).toHaveCount(0);
+  } finally {
+    db.prepare("delete from articles where feed_id = ?").run(feedId);
+    db.prepare("delete from feeds where id = ?").run(feedId);
+    db.close();
   }
 });
 

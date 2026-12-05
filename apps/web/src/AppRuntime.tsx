@@ -197,8 +197,17 @@ const ARTICLE_STATE_OVERLAY_STORAGE_KEY = "dibao:article-state-overlay:v1";
 const ARTICLE_STATE_OVERLAY_TTL_MS = 24 * 60 * 60 * 1000;
 const ARTICLE_STATE_OVERLAY_LIMIT = 500;
 const RECOMMENDATION_SESSION_STORAGE_PREFIX = "dibao:recommendation-session:v1:";
+const SIDEBAR_COLLAPSED_STORAGE_KEY = "dibao:sidebar-collapsed:v1";
 const AUTH_GATE_RETRY_DELAYS_MS = [500, 1500, 3000, 5000, 10_000, 30_000] as const;
 const AUTH_GATE_ERROR_VISIBLE_AFTER_ATTEMPT = 1;
+
+function readSidebarCollapsed(): boolean {
+  try {
+    return window.localStorage.getItem(SIDEBAR_COLLAPSED_STORAGE_KEY) === "1";
+  } catch {
+    return false;
+  }
+}
 
 function authGateRetryDelayMs(attempt: number): number {
   return AUTH_GATE_RETRY_DELAYS_MS[
@@ -429,6 +438,7 @@ export function App() {
     initialReaderFilters.sourceSelection
   );
   const [appPage, setAppPage] = useState<AppPage>(initialRoute.page);
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(readSidebarCollapsed);
   const [unreadOnly, setUnreadOnly] = useState(initialReaderFilters.unreadOnly);
   const [timeWindow, setTimeWindow] = useState<ArticleTimeWindow>(
     initialReaderFilters.timeWindow
@@ -609,6 +619,13 @@ export function App() {
     return diagnosticsByFeedId;
   }, [feedDiagnostics]);
   const currentArticleView = appPage.type === "reader" ? appPage.view : "latest";
+  const selectedArticleIndex = selectedArticleId
+    ? articles.findIndex((article) => article.id === selectedArticleId)
+    : -1;
+  const previousArticleId =
+    selectedArticleIndex > 0 ? (articles[selectedArticleIndex - 1]?.id ?? null) : null;
+  const nextArticleId =
+    selectedArticleIndex >= 0 ? (articles[selectedArticleIndex + 1]?.id ?? null) : null;
   const articlesRef = useRef<ArticleListItem[]>(articles);
   const currentArticleViewRef = useRef<ArticleView>(currentArticleView);
   const articleListScrollKey = useMemo(
@@ -4185,6 +4202,18 @@ export function App() {
     setIsSourceDrawerOpen(false);
   }
 
+  function toggleSidebar() {
+    setSidebarCollapsed((current) => {
+      const next = !current;
+      try {
+        window.localStorage.setItem(SIDEBAR_COLLAPSED_STORAGE_KEY, next ? "1" : "0");
+      } catch {
+        // A blocked storage backend should not break navigation.
+      }
+      return next;
+    });
+  }
+
   function handleRetryArticleDetail() {
     if (selectedArticleId) {
       setDetailReloadRevision((current) => current + 1);
@@ -4632,9 +4661,12 @@ export function App() {
   }
 
   return (
-    <main className={styles.shell}>
+    <main
+      className={classNames(styles.shell, sidebarCollapsed ? styles.shellSidebarCollapsed : null)}
+      data-sidebar-collapsed={sidebarCollapsed ? "true" : "false"}
+    >
       {pwaStatusBanner}
-      <aside className={styles.sidebar} aria-label={t.navigation.ariaLabel}>
+      <aside className={styles.sidebar} aria-label={t.navigation.ariaLabel} data-testid="app-sidebar">
         <div className={styles.brand}>
           <img alt="" className={styles.brandMark} src="/logo-64.png" />
           <span>
@@ -4642,6 +4674,28 @@ export function App() {
             <small>{t.common.brandSubtitle}</small>
           </span>
         </div>
+        <button
+          aria-label={
+            sidebarCollapsed ? t.navigation.expandSidebar : t.navigation.collapseSidebar
+          }
+          aria-pressed={sidebarCollapsed}
+          className={styles.sidebarToggle}
+          data-testid="sidebar-toggle"
+          onClick={toggleSidebar}
+          title={sidebarCollapsed ? t.navigation.expandSidebar : t.navigation.collapseSidebar}
+          type="button"
+        >
+          <svg aria-hidden="true" focusable="false" viewBox="0 0 24 24" width="18" height="18">
+            <path
+              d={sidebarCollapsed ? "m9 5 7 7-7 7" : "m15 5-7 7 7 7"}
+              fill="none"
+              stroke="currentColor"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+              strokeWidth="1.8"
+            />
+          </svg>
+        </button>
         <nav className={styles.nav}>
           {navigationItems.map((item) => {
             const navigationPage = pageForNavigationItem(item);
@@ -5003,6 +5057,9 @@ export function App() {
               onSelectDiscoveryArticle={handleSelectArticle}
               onReadProgress={handleReadProgress}
               onRetryDetail={handleRetryArticleDetail}
+              onNavigateArticle={handleSelectArticle}
+              previousArticleId={previousArticleId}
+              nextArticleId={nextArticleId}
               pendingAction={
                 articleDetail && pendingArticleAction?.articleId === articleDetail.id
                   ? pendingArticleAction.intent
@@ -5151,6 +5208,9 @@ export function App() {
               onSelectDiscoveryArticle={handleSelectArticle}
               onReadProgress={handleReadProgress}
               onRetryDetail={handleRetryArticleDetail}
+              onNavigateArticle={handleSelectArticle}
+              previousArticleId={previousArticleId}
+              nextArticleId={nextArticleId}
               pendingAction={
                 articleDetail && pendingArticleAction?.articleId === articleDetail.id
                   ? pendingArticleAction.intent

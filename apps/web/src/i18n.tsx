@@ -17,6 +17,8 @@ export const zhCN = {
   navigation: {
     ariaLabel: "主导航",
     utilityMenuLabel: "更多",
+    collapseSidebar: "收起侧栏",
+    expandSidebar: "展开侧栏",
     items: {
       latest: "最新",
       recommended: "推荐",
@@ -1246,6 +1248,8 @@ export const zhCN = {
   reader: {
     originalLink: "原文",
     backToList: "返回列表",
+    previousArticle: "上一篇",
+    nextArticle: "下一篇",
     reload: "重新加载",
     selectArticleTitle: "选择一篇文章",
     selectArticleBody: "文章详情会在这里打开。",
@@ -1509,6 +1513,8 @@ export const enUS = {
   navigation: {
     ariaLabel: "Primary navigation",
     utilityMenuLabel: "More",
+    collapseSidebar: "Collapse sidebar",
+    expandSidebar: "Expand sidebar",
     items: {
       latest: "Latest",
       recommended: "For You",
@@ -2733,6 +2739,8 @@ export const enUS = {
   reader: {
     originalLink: "Original",
     backToList: "Back to list",
+    previousArticle: "Previous article",
+    nextArticle: "Next article",
     reload: "Reload",
     selectArticleTitle: "Select an article",
     selectArticleBody: "Article details will open here.",
@@ -2991,6 +2999,8 @@ export const jaJP = {
   navigation: {
     ariaLabel: "メインナビゲーション",
     utilityMenuLabel: "その他",
+    collapseSidebar: "サイドバーを閉じる",
+    expandSidebar: "サイドバーを開く",
     items: {
       latest: "最新",
       recommended: "おすすめ",
@@ -4215,6 +4225,8 @@ export const jaJP = {
   reader: {
     originalLink: "原文",
     backToList: "一覧に戻る",
+    previousArticle: "前の記事",
+    nextArticle: "次の記事",
     reload: "再読み込み",
     selectArticleTitle: "記事を選択",
     selectArticleBody: "記事の詳細はここに表示されます。",

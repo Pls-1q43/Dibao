@@ -2314,6 +2314,7 @@ export function ArticleDetailPanel(props: {
   onBackToList: () => void;
   onCloseExplanation: () => void;
   onLoadRelatedArticles?: () => void;
+  onNavigateArticle?: (articleId: string) => void;
   onOpenExplanation: () => void;
   onOpenRelatedSearch?: () => void;
   onRetryPersonalizedRelated?: () => void;
@@ -2331,6 +2332,8 @@ export function ArticleDetailPanel(props: {
   readerSettings: ReaderSettings;
   relatedDiscovery?: ReaderDiscoveryPanelState;
   personalizedDiscovery?: ReaderDiscoveryPanelState;
+  previousArticleId?: string | null;
+  nextArticleId?: string | null;
 }) {
   const { t, formatArticleDate } = useI18n();
   const readerPanelRef = useRef<HTMLElement>(null);
@@ -2384,6 +2387,57 @@ export function ArticleDetailPanel(props: {
       style={readerStyleFor(props.readerSettings)}
       aria-labelledby="reader-title"
     >
+      {props.article && props.onNavigateArticle ? (
+        <div className={styles.readerNavOverlay}>
+          <button
+            aria-label={t.reader.previousArticle}
+            className={classNames(styles.readerNavButton, styles.readerNavPrevious)}
+            disabled={!props.previousArticleId}
+            onClick={() => {
+              if (props.previousArticleId) {
+                props.onNavigateArticle?.(props.previousArticleId);
+              }
+            }}
+            title={t.reader.previousArticle}
+            type="button"
+          >
+            <svg aria-hidden="true" focusable="false" viewBox="0 0 24 24" width="18" height="18">
+              <path
+                d="m15 5-7 7 7 7"
+                fill="none"
+                stroke="currentColor"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+                strokeWidth="1.8"
+              />
+            </svg>
+          </button>
+          <button
+            aria-label={t.reader.nextArticle}
+            className={classNames(styles.readerNavButton, styles.readerNavNext)}
+            disabled={!props.nextArticleId}
+            onClick={() => {
+              if (props.nextArticleId) {
+                props.onNavigateArticle?.(props.nextArticleId);
+              }
+            }}
+            title={t.reader.nextArticle}
+            type="button"
+          >
+            <svg aria-hidden="true" focusable="false" viewBox="0 0 24 24" width="18" height="18">
+              <path
+                d="m9 5 7 7-7 7"
+                fill="none"
+                stroke="currentColor"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+                strokeWidth="1.8"
+              />
+            </svg>
+          </button>
+        </div>
+      ) : null}
+
       {props.isDetailLoading && !props.article ? <ReaderSkeleton /> : null}
 
       {!props.isDetailLoading && props.detailError ? (
