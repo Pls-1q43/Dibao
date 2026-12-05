@@ -182,6 +182,7 @@ describe("FeedRefreshService article identity by canonical URL", () => {
       expect(result.articlesSeen).toBe(3);
       expect(result.articlesCreated).toBe(2);
       expect(result.articlesUpdated).toBe(1);
+      expect(result.articleIds).toHaveLength(2);
       expect(articleCountForFeed(db, result.feed.id)).toBe(2);
       const same = articles.findByFeedIdAndCanonicalUrl(
         result.feed.id,
@@ -190,6 +191,57 @@ describe("FeedRefreshService article identity by canonical URL", () => {
       expect(same?.title).toBe("Same second");
       expect(
         articles.findByFeedIdAndCanonicalUrl(result.feed.id, "https://example.com/unrelated")
+      ).not.toBeNull();
+    } finally {
+      db.close();
+    }
+  });
+
+  it("skips a GUID moved onto another existing article's URL without losing either identity", async () => {
+    const db = fixtureDb();
+    try {
+      const feeds = new SqliteFeedRepository(db);
+      const articles = new SqliteArticleRepository(db);
+      const actions = new SqliteArticleActionRepository(db);
+      let xml = rssWithItems([
+        { title: "Alpha", link: "https://example.com/a", guid: "alpha" },
+        { title: "Beta", link: "https://example.com/b", guid: "beta" }
+      ]);
+      const service = new FeedRefreshService({
+        db,
+        feeds,
+        articles,
+        fetcher: async () => new Response(xml),
+        resolveHostname: publicTestResolver,
+        now: () => 1000
+      });
+
+      const first = await service.addFeed({ feedUrl: "https://example.com/feed.xml" });
+      const alpha = articles.findByFeedIdAndCanonicalUrl(first.feed.id, "https://example.com/a");
+      const beta = articles.findByFeedIdAndCanonicalUrl(first.feed.id, "https://example.com/b");
+      expect(alpha).not.toBeNull();
+      expect(beta).not.toBeNull();
+      actions.record({ articleId: beta?.id ?? "", type: "favorite", now: 1001 });
+
+      xml = rssWithItems([
+        { title: "Beta moved", link: "https://example.com/a", guid: "beta" },
+        { title: "Gamma", link: "https://example.com/c", guid: "gamma" }
+      ]);
+      const refreshed = await service.refreshFeed(first.feed.id);
+
+      expect(refreshed.articlesSeen).toBe(2);
+      expect(refreshed.articlesCreated).toBe(1);
+      expect(refreshed.articlesUpdated).toBe(0);
+      expect(
+        articles.findByFeedIdAndCanonicalUrl(first.feed.id, "https://example.com/a")?.id
+      ).toBe(alpha?.id);
+      expect(
+        articles.findByFeedIdAndCanonicalUrl(first.feed.id, "https://example.com/a")?.title
+      ).toBe("Alpha");
+      expect(articles.findById(beta?.id ?? "")?.canonicalUrl).toBe("https://example.com/b");
+      expect(articles.findDetailById(beta?.id ?? "")?.state.favorited).toBe(true);
+      expect(
+        articles.findByFeedIdAndCanonicalUrl(first.feed.id, "https://example.com/c")
       ).not.toBeNull();
     } finally {
       db.close();

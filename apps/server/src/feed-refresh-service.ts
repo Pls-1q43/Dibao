@@ -196,6 +196,7 @@ export class FeedRefreshService {
       item: ParsedFeedItem;
       feedContentHash: string;
     }> = [];
+    const recordIndexByArticleId = new Map<string, number>();
 
     // A single large RSS transaction keeps SQLite's only writer lock for the
     // full feed/FTS write. Bound each lock window so the HTTP process can serve
@@ -212,11 +213,25 @@ export class FeedRefreshService {
             source: "feed"
           });
           const articleInput = articleInputForFeedItem(feed, item, fetchedAt, feedContentHash);
-          const existing =
-            this.options.articles.findById(articleInput.id) ??
-            (articleInput.canonicalUrl
-              ? this.options.articles.findByFeedIdAndCanonicalUrl(feed.id, articleInput.canonicalUrl)
-              : null);
+          const existingById = this.options.articles.findById(articleInput.id);
+          const canonicalUrlHolder =
+            articleInput.canonicalUrl &&
+            existingById?.canonicalUrl !== articleInput.canonicalUrl
+              ? this.options.articles.findByFeedIdAndCanonicalUrl(
+                  feed.id,
+                  articleInput.canonicalUrl
+                )
+              : null;
+          if (
+            existingById &&
+            canonicalUrlHolder &&
+            canonicalUrlHolder.id !== existingById.id
+          ) {
+            // The feed moved this GUID onto a URL another live article owns. Neither
+            // identity can be rebound without orphaning history, so skip the item.
+            continue;
+          }
+          const existing = existingById ?? canonicalUrlHolder;
           const existingContentHash = existing?.contentHash ?? null;
           const article = this.options.articles.upsert(articleInput);
           if (isRetentionDeletedArticle(article)) {
@@ -244,8 +259,15 @@ export class FeedRefreshService {
         return result;
       })();
       for (const record of batch) {
-        articleIds.push(record.article.id);
-        records.push(record);
+        const existingIndex = recordIndexByArticleId.get(record.article.id);
+        if (existingIndex === undefined) {
+          recordIndexByArticleId.set(record.article.id, records.length);
+          articleIds.push(record.article.id);
+          records.push(record);
+          continue;
+        }
+        // Same-batch duplicates collapse to the last item so content work runs once.
+        records[existingIndex] = record;
       }
       await delayImmediate();
     }
