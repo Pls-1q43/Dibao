@@ -212,7 +212,11 @@ export class FeedRefreshService {
             source: "feed"
           });
           const articleInput = articleInputForFeedItem(feed, item, fetchedAt, feedContentHash);
-          const existing = this.options.articles.findById(articleInput.id);
+          const existing =
+            this.options.articles.findById(articleInput.id) ??
+            (articleInput.canonicalUrl
+              ? this.options.articles.findByFeedIdAndCanonicalUrl(feed.id, articleInput.canonicalUrl)
+              : null);
           const existingContentHash = existing?.contentHash ?? null;
           const article = this.options.articles.upsert(articleInput);
           if (isRetentionDeletedArticle(article)) {

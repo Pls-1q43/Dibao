@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import {
   openDatabase,
+  SqliteArticleActionRepository,
   SqliteArticleRepository,
   SqliteFeedRepository,
   type DibaoDatabase
@@ -155,9 +156,162 @@ describe("FeedRefreshService full content maintenance", () => {
   });
 });
 
+describe("FeedRefreshService article identity by canonical URL", () => {
+  it("reuses one article for a same-batch duplicate URL with different GUIDs", async () => {
+    const db = fixtureDb();
+    try {
+      const feeds = new SqliteFeedRepository(db);
+      const articles = new SqliteArticleRepository(db);
+      const service = new FeedRefreshService({
+        db,
+        feeds,
+        articles,
+        fetcher: feedFetcher(
+          rssWithItems([
+            { title: "Same first", link: "https://example.com/same", guid: "same-a" },
+            { title: "Same second", link: "https://example.com/same", guid: "same-b" },
+            { title: "Unrelated", link: "https://example.com/unrelated", guid: "unrelated" }
+          ])
+        ),
+        resolveHostname: publicTestResolver,
+        now: () => 1000
+      });
+
+      const result = await service.addFeed({ feedUrl: "https://example.com/feed.xml" });
+
+      expect(result.articlesSeen).toBe(3);
+      expect(result.articlesCreated).toBe(2);
+      expect(result.articlesUpdated).toBe(1);
+      expect(articleCountForFeed(db, result.feed.id)).toBe(2);
+      const same = articles.findByFeedIdAndCanonicalUrl(
+        result.feed.id,
+        "https://example.com/same"
+      );
+      expect(same?.title).toBe("Same second");
+      expect(
+        articles.findByFeedIdAndCanonicalUrl(result.feed.id, "https://example.com/unrelated")
+      ).not.toBeNull();
+    } finally {
+      db.close();
+    }
+  });
+
+  it("keeps read and favorite state when a later refresh changes the GUID", async () => {
+    const db = fixtureDb();
+    try {
+      const feeds = new SqliteFeedRepository(db);
+      const articles = new SqliteArticleRepository(db);
+      const actions = new SqliteArticleActionRepository(db);
+      let xml = rssWithItems([
+        { title: "Alpha", link: "https://example.com/alpha", guid: "alpha-1" }
+      ]);
+      const service = new FeedRefreshService({
+        db,
+        feeds,
+        articles,
+        fetcher: async () => new Response(xml),
+        resolveHostname: publicTestResolver,
+        now: () => 1000
+      });
+
+      const first = await service.addFeed({ feedUrl: "https://example.com/feed.xml" });
+      const original = articles.findByFeedIdAndCanonicalUrl(
+        first.feed.id,
+        "https://example.com/alpha"
+      );
+      expect(original).not.toBeNull();
+      actions.record({ articleId: original?.id ?? "", type: "favorite", now: 1001 });
+      actions.record({ articleId: original?.id ?? "", type: "mark_read", now: 1002 });
+
+      xml = rssWithItems([
+        { title: "Alpha renamed", link: "https://example.com/alpha", guid: "alpha-2" },
+        { title: "Beta", link: "https://example.com/beta", guid: "beta-1" }
+      ]);
+      const refreshed = await service.refreshFeed(first.feed.id);
+
+      expect(refreshed.articlesSeen).toBe(2);
+      expect(refreshed.articlesCreated).toBe(1);
+      expect(refreshed.articlesUpdated).toBe(1);
+      expect(articleCountForFeed(db, first.feed.id)).toBe(2);
+      const same = articles.findByFeedIdAndCanonicalUrl(
+        first.feed.id,
+        "https://example.com/alpha"
+      );
+      expect(same?.id).toBe(original?.id);
+      expect(same?.title).toBe("Alpha renamed");
+      const detail = articles.findDetailById(original?.id ?? "");
+      expect(detail?.state.favorited).toBe(true);
+      expect(detail?.state.read).toBe(true);
+    } finally {
+      db.close();
+    }
+  });
+
+  it("does not merge equal article URLs from different feeds", async () => {
+    const db = fixtureDb();
+    try {
+      const feeds = new SqliteFeedRepository(db);
+      const articles = new SqliteArticleRepository(db);
+      const service = new FeedRefreshService({
+        db,
+        feeds,
+        articles,
+        fetcher: feedFetcher(
+          rssWithItems([
+            { title: "Shared", link: "https://example.com/shared", guid: "shared" }
+          ])
+        ),
+        resolveHostname: publicTestResolver,
+        now: () => 1000
+      });
+
+      const first = await service.addFeed({ feedUrl: "https://example.com/feed-one.xml" });
+      const second = await service.addFeed({ feedUrl: "https://example.com/feed-two.xml" });
+
+      expect(articleCountForFeed(db, first.feed.id)).toBe(1);
+      expect(articleCountForFeed(db, second.feed.id)).toBe(1);
+      expect(
+        articles.findByFeedIdAndCanonicalUrl(first.feed.id, "https://example.com/shared")?.id
+      ).not.toBe(
+        articles.findByFeedIdAndCanonicalUrl(second.feed.id, "https://example.com/shared")?.id
+      );
+    } finally {
+      db.close();
+    }
+  });
+});
+
 function fixtureDb(): DibaoDatabase {
   const dir = mkdtempSync(join(tmpdir(), "dibao-feed-refresh-"));
   return openDatabase(join(dir, "test.sqlite"), { migrate: true });
+}
+
+function articleCountForFeed(db: DibaoDatabase, feedId: string): number {
+  const row = db
+    .prepare("select count(*) as count from articles where feed_id = ?")
+    .get(feedId) as { count: number };
+  return row.count;
+}
+
+function rssWithItems(items: Array<{ title: string; link: string; guid: string }>): string {
+  return `<?xml version="1.0"?>
+<rss version="2.0">
+  <channel>
+    <title>Identity Fixture</title>
+    <link>https://example.com/</link>
+    <description>Identity fixture</description>
+    ${items
+      .map(
+        (item) => `<item>
+      <title>${item.title}</title>
+      <link>${item.link}</link>
+      <guid>${item.guid}</guid>
+      <description>${item.title} summary</description>
+    </item>`
+      )
+      .join("")}
+  </channel>
+</rss>`;
 }
 
 function feedFetcher(xml: string) {

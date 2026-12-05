@@ -123,6 +123,7 @@ export interface ArticleRepository {
   cleanupForRetention(articleIds: string[], now: number): ArticleRetentionCleanupResult;
   countUnreadForScope(scope: ArticleScope): number;
   findById(id: string): ArticleRow | null;
+  findByFeedIdAndCanonicalUrl(feedId: string, canonicalUrl: string): ArticleRow | null;
   findDetailById(id: string, input?: { rankContext?: string }): ArticleDetailRow | null;
   findDetailsByIds(articleIds: string[], input?: { rankContext?: string }): ArticleDetailRow[];
   findOfflineMetadataByIds(articleIds: string[]): OfflineArticleMetadataRow[];
@@ -352,6 +353,20 @@ export class SqliteArticleRepository implements ArticleRepository {
         `
       )
       .get(id) as ArticleDbRow | undefined;
+    return row ? mapArticle(row) : null;
+  }
+
+  findByFeedIdAndCanonicalUrl(feedId: string, canonicalUrl: string): ArticleRow | null {
+    const row = this.db
+      .prepare(
+        `
+          ${baseArticleSelect()}
+          where feed_id = ?
+            and canonical_url = ?
+          limit 1
+        `
+      )
+      .get(feedId, canonicalUrl) as ArticleDbRow | undefined;
     return row ? mapArticle(row) : null;
   }
 
@@ -1655,6 +1670,56 @@ export class SqliteArticleRepository implements ArticleRepository {
   upsert(input: UpsertArticleInput): ArticleRow {
     const now = input.now ?? Date.now();
     const discoveredAt = input.discoveredAt ?? now;
+    const existingById = this.findById(input.id);
+    const existingByUrl =
+      existingById === null && input.canonicalUrl
+        ? this.findByFeedIdAndCanonicalUrl(input.feedId, input.canonicalUrl)
+        : null;
+
+    // A feed can keep the same canonical URL while changing GUIDs. The schema enforces
+    // (feed_id, canonical_url) uniqueness, so reuse that row and keep its id, GUID and
+    // dedupe key; deriving a new id would orphan read/favorite/ranking state.
+    if (!existingById && existingByUrl) {
+      this.db
+        .prepare(
+          `
+            update articles
+            set
+              url = ?,
+              canonical_url = ?,
+              title = ?,
+              author = ?,
+              summary = ?,
+              published_at = ?,
+              content_hash = ?,
+              status = case
+                when deleted_at is not null or status = 'deleted' then 'deleted'
+                else ?
+              end,
+              updated_at = ?
+            where id = ?
+          `
+        )
+        .run(
+          input.url,
+          input.canonicalUrl ?? null,
+          input.title,
+          input.author ?? null,
+          input.summary ?? null,
+          input.publishedAt ?? null,
+          input.contentHash ?? null,
+          input.status ?? "active",
+          now,
+          existingByUrl.id
+        );
+
+      this.syncFts(existingByUrl.id);
+      const reused = this.findById(existingByUrl.id);
+      if (!reused) {
+        throw new Error(`Failed to reuse article: ${existingByUrl.id}`);
+      }
+      return reused;
+    }
 
     this.db
       .prepare(
