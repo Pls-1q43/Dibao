@@ -24,7 +24,7 @@ import {
 import { signPluginPackage } from "@dibao/plugin-sdk";
 import { parseOpml } from "@dibao/rss";
 import { dibaoVersion } from "@dibao/shared";
-import { buildServer as buildRealServer, getHealth } from "./app.js";
+import { buildServer as buildRealServer, getHealth, type DibaoServerInstance } from "./app.js";
 import type { HostnameResolver } from "./controlled-fetch.js";
 import type { FeedFetcher } from "./feed-refresh-service.js";
 import { foregroundActivitySignalPath } from "./foreground-activity.js";
@@ -3507,6 +3507,83 @@ describe("server API vertical slice", () => {
           }
         }
       });
+    } finally {
+      await app.close();
+      db.close();
+    }
+  });
+
+  it.each([true, false])("bounds continuous foreground deferral only off the HTTP event loop (worker=%s)", async (dedicatedBackgroundWorker) => {
+    const databasePath = tempDatabasePath();
+    const db = openDatabase(databasePath, { migrate: true });
+    const feeds = new SqliteFeedRepository(db);
+    const articles = new SqliteArticleRepository(db);
+    const jobs = new SqliteJobRepository(db);
+    const { index } = createActiveEmbeddingDiagnosticsFixture(db, { providerTestStatus: "success" });
+    const createdAt = 5000;
+    let now = 110_000;
+    let feedRefreshes = 0;
+    let providerCalls = 0;
+    feeds.upsert({ id: "feed_fair", title: "Fair", feedUrl: "https://example.com/feed.xml", now: createdAt });
+    articles.upsert({
+      id: "article_fair", feedId: "feed_fair", url: "https://example.com/article", title: "Eligible unread article",
+      discoveredAt: createdAt, dedupeKey: "fair", now: createdAt
+    });
+    new SqliteVecVectorStore(db).upsertArticleVector({
+      articleId: "article_fair", embeddingIndexId: index.id, vector: [1, 0, 0],
+      contentHash: `article_fair:${createdAt}`, now: createdAt
+    });
+    const app = buildServer({
+      db, databasePath, logger: false, now: () => now, dedicatedBackgroundWorker,
+      recordForegroundActivity: true, foregroundQuietWindowMs: 30_000,
+      foregroundActivityWriteThrottleMs: 0, jobRunnerMaxJobsPerDrain: 5,
+      feedFetcher: async () => {
+        feedRefreshes += 1;
+        return new Response('<rss version="2.0"><channel><title>Fair</title><link>https://example.com/</link><description>Fixture</description></channel></rss>');
+      },
+      embeddingFetcher: async () => { providerCalls += 1; throw new Error("Unexpected embedding call"); }
+    });
+    const drain = (app as DibaoServerInstance).drainBackgroundJobsNow!;
+    const list = () => app.inject({ method: "GET", url: "/api/articles?view=recommended&unreadOnly=true" });
+    const queue = (prefix: string, count: number, enqueuedAt: number) => {
+      for (let i = 0; i < count; i++) {
+        jobs.enqueue({
+          id: `${prefix}_${i}`, type: "feed_refresh", payloadJson: JSON.stringify({ feedId: "feed_fair" }), now: enqueuedAt
+        });
+      }
+    };
+    try {
+      // An eligible article has a stored embedding but no canonical rank yet.
+      // Recovery must reuse that vector without queueing or calling a provider.
+      expect((await list()).json().data).toEqual([]);
+      jobs.enqueue({ id: "job_rank_fair", type: "ranking_recalculate", priority: -20, now: createdAt });
+      queue("refresh_old", 12, createdAt);
+      await expect(drain()).resolves.toBe(5);
+      expect(jobs.findById("job_rank_fair")).toMatchObject({
+        status: "queued", attempts: 0, runAfter: dedicatedBackgroundWorker ? 125_000 : 140_000
+      });
+      expect(feedRefreshes).toBe(0);
+
+      now = dedicatedBackgroundWorker ? 125_000 : 140_000;
+      expect((await list()).statusCode).toBe(200); // User is still reading; extends quiet window again.
+      queue("refresh_new", 10, now);
+      await expect(drain()).resolves.toBe(5);
+      if (dedicatedBackgroundWorker) {
+        expect(jobs.findById("job_rank_fair")).toMatchObject({ status: "succeeded", attempts: 1 });
+        expect(feedRefreshes).toBe(4);
+        expect(jobs.countByTypeAndStatus("feed_refresh", "succeeded")).toBe(4);
+        const recovered = await list();
+        expect(recovered.statusCode, recovered.body).toBe(200);
+        expect(recovered.json().data).toEqual([expect.objectContaining({ id: "article_fair" })]);
+        const inventory = await app.inject({ method: "GET", url: "/api/recommendation/inventory?unreadOnly=true" });
+        expect(inventory.json().data).toMatchObject({ sortedCount: 1, fallbackCount: 0 });
+      } else {
+        expect(jobs.findById("job_rank_fair")).toMatchObject({ status: "queued", attempts: 0, runAfter: 170_000 });
+        expect(feedRefreshes).toBe(0);
+      }
+      expect(providerCalls).toBe(0);
+      expect(jobs.countByTypeAndStatus("embedding_generate", "queued")).toBe(0);
+      expect(jobs.countByTypeAndStatus("feed_refresh", "queued")).toBeGreaterThan(0);
     } finally {
       await app.close();
       db.close();

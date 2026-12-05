@@ -521,6 +521,7 @@ const ARTICLE_EXPLANATION_CACHE_MAX_ENTRIES = 500;
 const RECOMMENDATION_SESSION_TTL_MS = 24 * 60 * 60_000;
 const RECOMMENDATION_SESSION_MAX_ITEMS = 1_000;
 const WAL_MAINTENANCE_INTERVAL_MS = 5 * 60_000;
+const MAX_READER_PIPELINE_FOREGROUND_DEFER_MS = 2 * 60_000;
 const WAL_MAINTENANCE_MIN_BYTES = 16 * 1024 * 1024;
 
 type BuildServerOptions = {
@@ -537,6 +538,7 @@ type BuildServerOptions = {
   authMaxFailedLoginAttempts?: number;
   authLoginLockoutMs?: number;
   backgroundJobs?: boolean;
+  dedicatedBackgroundWorker?: boolean;
   feedRefreshIntervalMs?: number;
   retentionCleanupIntervalMs?: number;
   jobHistoryCleanupIntervalMs?: number;
@@ -1187,6 +1189,7 @@ export function buildServer(options: BuildServerOptions = {}) {
     pollIntervalMs: options.jobRunnerIntervalMs,
     retryDelayMs: options.jobRetryDelayMs,
     maxJobsPerDrain: options.jobRunnerMaxJobsPerDrain,
+    reservedJobType: RANKING_RECALCULATE_JOB_TYPE,
     onEvent: (event) => {
       app.log.info(jobRunnerEventLog(event), "job.runner");
       if (
@@ -1207,13 +1210,26 @@ export function buildServer(options: BuildServerOptions = {}) {
         quietWindowMs: foregroundQuietWindowMs,
         signalPath: foregroundSignalPath
       });
-      return deferUntil
-        ? {
-            run: false,
-            deferUntil,
-            reason: `Deferred ${job.type} until foreground quiet window ends`
-          }
-        : { run: true };
+      if (!deferUntil) {
+        return { run: true };
+      }
+
+      // Feed ingestion and canonical ranking are essential to the test/deployed
+      // reader, not optional maintenance. In the separate worker only, bound
+      // foreground deferral. The HTTP event loop must never run an overdue heavy
+      // job just because users kept reading; standalone keeps the quiet gate.
+      const deadline = options.dedicatedBackgroundWorker &&
+        (job.type === RANKING_RECALCULATE_JOB_TYPE || job.type === "feed_refresh")
+        ? job.createdAt + MAX_READER_PIPELINE_FOREGROUND_DEFER_MS
+        : Number.POSITIVE_INFINITY;
+      if (now >= deadline) {
+        return { run: true };
+      }
+      return {
+        run: false,
+        deferUntil: Math.min(deferUntil, deadline),
+        reason: `Deferred ${job.type} for foreground activity`
+      };
     },
     onError: (error) => app.log.error(error)
   });

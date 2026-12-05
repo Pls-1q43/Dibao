@@ -172,6 +172,40 @@ describe("job runner foundation", () => {
     }
   });
 
+  it("reserves a due ranking slot across drains without starving ordinary jobs", async () => {
+    const db = createEmptyDatabase();
+    const jobs = new SqliteJobRepository(db);
+    const calls: string[] = [];
+    let serial = 0;
+    function enqueue(type: "feed_refresh" | "ranking_recalculate", now = 1000) {
+      jobs.enqueue({ id: `job_fair_${++serial}`, type, now, priority: type === "feed_refresh" ? 0 : -20 });
+    }
+    const runner = new JobRunner({
+      jobs,
+      now: () => 1000,
+      maxJobsPerDrain: 2,
+      reservedJobType: "ranking_recalculate",
+      handlers: {
+        feed_refresh: () => { calls.push("feed"); enqueue("feed_refresh"); },
+        ranking_recalculate: () => { calls.push("rank"); enqueue("ranking_recalculate"); }
+      }
+    });
+    try {
+      for (let index = 0; index < 6; index++) enqueue("feed_refresh");
+      enqueue("ranking_recalculate", 2000);
+      await runner.drainDue();
+      await runner.drainDue();
+      await runner.drainDue();
+      expect(calls).toEqual(Array(6).fill("feed"));
+      enqueue("ranking_recalculate");
+      for (let index = 0; index < 5; index++) await runner.drainDue();
+      expect(calls.slice(6)).toEqual(["rank", "feed", "feed", "feed", "feed", "rank", "feed", "feed", "feed", "feed"]);
+      expect(jobs.countByTypeAndStatus("feed_refresh", "queued")).toBe(6);
+    } finally {
+      db.close();
+    }
+  });
+
   it("limits each drain pass when maxJobsPerDrain is configured", async () => {
     const db = createEmptyDatabase();
     const jobs = new SqliteJobRepository(db);

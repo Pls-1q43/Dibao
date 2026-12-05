@@ -30,6 +30,8 @@ export type JobRunnerOptions = {
   pollIntervalMs?: number;
   retryDelayMs?: number;
   maxJobsPerDrain?: number;
+  // Reserve one claim for a due job of this type after four ordinary claims.
+  reservedJobType?: JobType;
   onError?: (error: unknown) => void;
   onEvent?: (event: JobRunnerEvent) => void;
 };
@@ -48,6 +50,8 @@ export class DeferredJobRun extends Error {
   }
 }
 
+const ORDINARY_CLAIMS_PER_RESERVED_SLOT = 4;
+
 export class JobRunner {
   private readonly now: () => number;
   private readonly pollIntervalMs: number;
@@ -57,6 +61,7 @@ export class JobRunner {
   private followUpTimer: ReturnType<typeof setTimeout> | null = null;
   private isDraining = false;
   private stopped = false;
+  private ordinaryClaims = 0;
 
   constructor(private readonly options: JobRunnerOptions) {
     this.now = options.now ?? Date.now;
@@ -131,9 +136,19 @@ export class JobRunner {
 
   async runDueOnce(): Promise<JobRow | null> {
     if (this.stopped) return null;
-    const job = this.options.jobs.claimNextDue(this.now());
+    const now = this.now();
+    const { reservedJobType, jobs } = this.options;
+    const reservedJob = reservedJobType && this.ordinaryClaims >= ORDINARY_CLAIMS_PER_RESERVED_SLOT
+      ? jobs.claimNextDue(now, reservedJobType)
+      : null;
+    const job = reservedJob ?? jobs.claimNextDue(now);
     if (!job) {
       return null;
+    }
+    if (reservedJobType) {
+      this.ordinaryClaims = job.type === reservedJobType
+        ? 0
+        : Math.min(ORDINARY_CLAIMS_PER_RESERVED_SLOT, this.ordinaryClaims + 1);
     }
     this.emit({ event: "claimed", job: eventJob(job) });
 

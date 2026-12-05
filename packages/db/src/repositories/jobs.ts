@@ -25,7 +25,7 @@ type JobDbRow = {
 
 export interface JobRepository {
   claimById(id: string, now: number): JobRow | null;
-  claimNextDue(now: number): JobRow | null;
+  claimNextDue(now: number, type?: JobType): JobRow | null;
   countByTypeAndStatus(type: JobType, status: JobStatus): number;
   deleteFinishedBefore(input: { cutoff: number; limit?: number }): number;
   enqueue(input: EnqueueJobInput): JobRow;
@@ -110,7 +110,7 @@ export class SqliteJobRepository implements JobRepository {
     return result.changes;
   }
 
-  claimNextDue(now: number): JobRow | null {
+  claimNextDue(now: number, type?: JobType): JobRow | null {
     return this.db.transaction(() => {
       const candidate = this.db
         .prepare(
@@ -120,11 +120,12 @@ export class SqliteJobRepository implements JobRepository {
             where status = 'queued'
               and run_after <= ?
               and attempts < max_attempts
-            order by priority desc, run_after, created_at, id
+              ${type === undefined ? "" : "and type = ?"}
+            order by ${type === undefined ? "priority desc, " : ""}run_after, created_at, id
             limit 1
           `
         )
-        .get(now) as { id: string } | undefined;
+        .get(...(type === undefined ? [now] : [now, type])) as { id: string } | undefined;
 
       if (!candidate) {
         return null;
