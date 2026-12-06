@@ -627,7 +627,6 @@ export function App() {
   const nextArticleId =
     selectedArticleIndex >= 0 ? (articles[selectedArticleIndex + 1]?.id ?? null) : null;
   const articlesRef = useRef<ArticleListItem[]>(articles);
-  const readerOriginId = useRef<string | null>(null);
   const currentArticleViewRef = useRef<ArticleView>(currentArticleView);
   const articleListScrollKey = useMemo(
     () =>
@@ -4199,14 +4198,6 @@ export function App() {
     if (selectedArticleId !== articleId) {
       window.history.pushState({ dibaoArticleId: articleId }, "", href);
     }
-    if (!selectedArticleId) {
-      readerOriginId.current = listArticle?.id ?? null;
-      if (listArticle && window.matchMedia("(min-width: 768px)").matches) {
-        window.requestAnimationFrame(() => {
-          document.getElementById("reader-title")?.focus({ preventScroll: true });
-        });
-      }
-    }
     setSelectedArticleId(articleId);
     setIsSourceDrawerOpen(false);
   }
@@ -4342,12 +4333,11 @@ export function App() {
             unreadOnly
           })
     );
-    const originId = readerOriginId.current ?? selectedArticleId;
-    readerOriginId.current = null;
+    const focusId = selectedArticleId;
     clearSelectedArticle();
-    if (originId && window.matchMedia("(min-width: 768px)").matches) {
+    if (focusId && window.matchMedia("(min-width: 768px)").matches) {
       window.requestAnimationFrame(() => {
-        const origin = document.querySelector<HTMLElement>(`[data-article-id="${CSS.escape(originId)}"] > a`);
+        const origin = document.querySelector<HTMLElement>(`[data-article-id="${CSS.escape(focusId)}"] > a`);
         if (origin?.getClientRects().length) origin.focus({ preventScroll: true });
       });
     }

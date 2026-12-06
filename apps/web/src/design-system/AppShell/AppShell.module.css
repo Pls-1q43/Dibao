@@ -4126,35 +4126,6 @@
   }
 }
 
-@media (min-width: 768px) {
-  .workspace:not(.workspaceReading) {
-    grid-template-columns: minmax(0, 1fr);
-  }
-
-  .workspace:not(.workspaceReading) .readerPanel {
-    display: none;
-  }
-
-  .workspace:not(.workspaceReading) .articlePanel {
-    width: min(900px, 100%);
-    margin-inline: auto;
-    border-left: var(--border-default);
-    border-right: var(--border-default);
-  }
-
-  .workspaceReading {
-    grid-template-columns: minmax(0, 1fr);
-  }
-
-  .workspaceReading .articlePanel {
-    display: none;
-  }
-
-  .workspaceReading .readerPanel {
-    display: block;
-  }
-}
-
 @media (max-width: 767px) {
   .pwaStatusStack {
     top: calc(var(--space-2) + env(safe-area-inset-top, 0px));
