@@ -183,9 +183,18 @@ export class SqliteSessionRepository implements SessionRepository {
   }
 
   touchSession(id: string, lastSeenAt: number): void {
-    this.db
-      .prepare("update sessions set last_seen_at = ? where id = ?")
-      .run(lastSeenAt, id);
+    // This optional timestamp must not hold the HTTP thread while another
+    // process owns the SQLite write lock. Scope the override to this one
+    // synchronous statement; AuthService handles SQLITE_BUSY but not other errors.
+    const busyTimeout = this.db.pragma("busy_timeout", { simple: true }) as number;
+    this.db.pragma("busy_timeout = 0");
+    try {
+      this.db
+        .prepare("update sessions set last_seen_at = ? where id = ?")
+        .run(lastSeenAt, id);
+    } finally {
+      this.db.pragma(`busy_timeout = ${busyTimeout}`);
+    }
   }
 }
 
