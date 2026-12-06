@@ -439,6 +439,7 @@ export function App() {
   );
   const [appPage, setAppPage] = useState<AppPage>(initialRoute.page);
   const [sidebarCollapsed, setSidebarCollapsed] = useState(readSidebarCollapsed);
+  const [immersiveReading, setImmersiveReading] = useState(false);
   const [unreadOnly, setUnreadOnly] = useState(initialReaderFilters.unreadOnly);
   const [timeWindow, setTimeWindow] = useState<ArticleTimeWindow>(
     initialReaderFilters.timeWindow
@@ -4214,6 +4215,44 @@ export function App() {
     });
   }
 
+  function focusArticleRow(articleId: string) {
+    window.requestAnimationFrame(() => {
+      const row = document.querySelector<HTMLElement>(
+        `[data-article-id="${CSS.escape(articleId)}"] > a`
+      );
+      if (row?.getClientRects().length) row.focus({ preventScroll: true });
+    });
+  }
+
+  function enterImmersiveReading() {
+    if (!selectedArticleId) return;
+    setImmersiveReading(true);
+    window.requestAnimationFrame(() => {
+      document.getElementById("reader-title")?.focus({ preventScroll: true });
+    });
+  }
+
+  function exitImmersiveReading() {
+    setImmersiveReading(false);
+    if (selectedArticleId) focusArticleRow(selectedArticleId);
+  }
+
+  useEffect(() => {
+    if (!immersiveReading) return;
+    if (!selectedArticleId) {
+      setImmersiveReading(false);
+      return;
+    }
+    function handleEscape(event: KeyboardEvent) {
+      if (event.key !== "Escape" || event.defaultPrevented) return;
+      if (event.target instanceof Element && event.target.closest('[role="dialog"]')) return;
+      event.preventDefault();
+      exitImmersiveReading();
+    }
+    window.addEventListener("keydown", handleEscape);
+    return () => window.removeEventListener("keydown", handleEscape);
+  }, [immersiveReading, selectedArticleId]);
+
   function handleRetryArticleDetail() {
     if (selectedArticleId) {
       setDetailReloadRevision((current) => current + 1);
@@ -4669,7 +4708,12 @@ export function App() {
 
   return (
     <main
-      className={classNames(styles.shell, sidebarCollapsed ? styles.shellSidebarCollapsed : null)}
+      className={classNames(
+        styles.shell,
+        sidebarCollapsed ? styles.shellSidebarCollapsed : null,
+        immersiveReading ? styles.shellImmersive : null
+      )}
+      data-immersive-reading={immersiveReading ? "true" : "false"}
       data-sidebar-collapsed={sidebarCollapsed ? "true" : "false"}
     >
       {pwaStatusBanner}
@@ -5064,6 +5108,9 @@ export function App() {
               onSelectDiscoveryArticle={handleSelectArticle}
               onReadProgress={handleReadProgress}
               onRetryDetail={handleRetryArticleDetail}
+              onEnterImmersive={enterImmersiveReading}
+              onExitImmersive={exitImmersiveReading}
+              immersive={immersiveReading}
               onNavigateArticle={handleSelectArticle}
               previousArticleId={previousArticleId}
               nextArticleId={nextArticleId}
@@ -5215,6 +5262,9 @@ export function App() {
               onSelectDiscoveryArticle={handleSelectArticle}
               onReadProgress={handleReadProgress}
               onRetryDetail={handleRetryArticleDetail}
+              onEnterImmersive={enterImmersiveReading}
+              onExitImmersive={exitImmersiveReading}
+              immersive={immersiveReading}
               onNavigateArticle={handleSelectArticle}
               previousArticleId={previousArticleId}
               nextArticleId={nextArticleId}

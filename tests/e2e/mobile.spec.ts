@@ -298,6 +298,10 @@ test("mobile MVP reader smoke has visible controls and no horizontal overflow", 
   await page.getByRole("link", { name: /E2E Article Alpha/ }).click();
   await expect(page.getByRole("heading", { name: "E2E Article Alpha" })).toBeVisible();
   await expect(page.getByRole("button", { name: "返回列表" })).toBeVisible();
+  // Desktop immersive reading is desktop-only; mobile keeps its existing reader.
+  await expect(page.getByTestId("reader-enter-immersive")).toBeHidden();
+  await expect(page.getByTestId("reader-exit-immersive")).toHaveCount(0);
+  await expect(page.locator("main")).toHaveAttribute("data-immersive-reading", "false");
   const readerPanel = page.getByTestId("reader-scroll-container");
   await expect(readerPanel.getByRole("button", { name: "收藏这篇文章" }).first()).toBeVisible();
   await expect(

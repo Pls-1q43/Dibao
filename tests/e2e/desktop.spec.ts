@@ -328,7 +328,7 @@ test("desktop MVP self-host smoke flow", async ({ page }) => {
   }
 });
 
-test("desktop keeps the three-column reader and lets the sidebar collapse independently", async ({
+test("desktop keeps the three-column reader with opt-in immersive reading", async ({
   page
 }) => {
   const feedId = `e2e-three-column-${Date.now()}`;
@@ -419,6 +419,81 @@ test("desktop keeps the three-column reader and lets the sidebar collapse indepe
     await page.getByRole("button", { name: "返回列表" }).click();
     await expect(page.getByTestId("article-list-scroll-container")).toBeVisible();
     await expect(page.locator(`article[data-article-id="${openedId}"]`)).toBeVisible();
+    // --- Immersive reading is opt-in from the detail column ---
+    await page.setViewportSize({ width: 1280, height: 800 });
+    await rowToOpen.getByRole("link").first().click();
+    await expect(reader).toBeVisible();
+    await expect(page.locator("#reader-title")).toHaveText(openedTitle);
+    await page.screenshot({ path: "test-results/issue-23-normal-three-column.png" });
+
+    const enterImmersive = page.getByTestId("reader-enter-immersive");
+    await expect(enterImmersive).toBeVisible();
+    await expect(page.locator("main")).toHaveAttribute("data-immersive-reading", "false");
+    await enterImmersive.click();
+    await expect(page.locator("main")).toHaveAttribute("data-immersive-reading", "true");
+
+    // Both left columns are gone entirely, not narrowed to an icon rail.
+    await expect(page.getByTestId("app-sidebar")).toBeHidden();
+    await expect(list).toBeHidden();
+    await expect(feedPanel).toBeHidden();
+    await expect(reader).toBeVisible();
+    await expect(page.locator("#reader-title")).toHaveText(openedTitle);
+
+    const immersiveGeometry = await page.evaluate(() => {
+      const article = document.querySelector("article[data-reader-theme]");
+      if (!(article instanceof HTMLElement)) throw new Error("Missing reader article");
+      const rect = article.getBoundingClientRect();
+      return {
+        left: Math.round(rect.left),
+        right: Math.round(window.innerWidth - rect.right),
+        viewport: window.innerWidth
+      };
+    });
+    expect(immersiveGeometry.left).toBeGreaterThan(120);
+    expect(immersiveGeometry.right).toBeGreaterThan(120);
+    expect(Math.abs(immersiveGeometry.left - immersiveGeometry.right)).toBeLessThanOrEqual(24);
+    await page.screenshot({ path: "test-results/issue-23-immersive-reading.png" });
+
+    // Previous/next stay inside the mode instead of dropping back to three columns.
+    const nextInImmersive = page.getByRole("button", { name: "下一篇" });
+    await expect(nextInImmersive).toBeVisible();
+    await expect(nextInImmersive).toBeEnabled();
+    await nextInImmersive.focus();
+    await page.keyboard.press("Enter");
+    await expect
+      .poll(async () => (await page.locator("#reader-title").textContent())?.trim())
+      .not.toBe(openedTitle);
+    await expect(page.locator("main")).toHaveAttribute("data-immersive-reading", "true");
+    await expect(page.getByTestId("app-sidebar")).toBeHidden();
+    await page.getByRole("button", { name: "上一篇" }).click();
+    await expect(page.locator("#reader-title")).toHaveText(openedTitle);
+
+    // Esc leaves the mode and returns to the same article in the three-column layout.
+    await page.keyboard.press("Escape");
+    await expect(page.locator("main")).toHaveAttribute("data-immersive-reading", "false");
+    await expect(page.getByTestId("app-sidebar")).toBeVisible();
+    await expect(list).toBeVisible();
+    await expect(feedPanel).toBeVisible();
+    await expect(page.locator("#reader-title")).toHaveText(openedTitle);
+    await expect(page.locator(`article[data-article-id="${openedId}"] > a`)).toBeFocused();
+    await page.screenshot({ path: "test-results/issue-23-exit-immersive.png" });
+
+    // The visible exit control does the same thing.
+    await page.getByTestId("reader-enter-immersive").click();
+    await expect(page.locator("main")).toHaveAttribute("data-immersive-reading", "true");
+    const exitImmersive = page.getByTestId("reader-exit-immersive");
+    await expect(exitImmersive).toBeVisible();
+    await exitImmersive.click();
+    await expect(page.locator("main")).toHaveAttribute("data-immersive-reading", "false");
+    await expect(list).toBeVisible();
+
+    // Leaving the reader must never leave the mode stuck on.
+    await page.getByTestId("reader-enter-immersive").click();
+    await expect(page.locator("main")).toHaveAttribute("data-immersive-reading", "true");
+    await page.getByRole("button", { name: "返回列表" }).click();
+    await expect(page.locator("main")).toHaveAttribute("data-immersive-reading", "false");
+    await expect(page.getByTestId("app-sidebar")).toBeVisible();
+    await expect(list).toBeVisible();
   } finally {
     db.prepare("delete from articles where feed_id = ?").run(feedId);
     db.prepare("delete from feeds where id = ?").run(feedId);

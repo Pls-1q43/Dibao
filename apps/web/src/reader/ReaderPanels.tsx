@@ -2313,6 +2313,9 @@ export function ArticleDetailPanel(props: {
   onPluginAction?: (action: PluginActionButton, context: PluginActionContext) => void;
   onBackToList: () => void;
   onCloseExplanation: () => void;
+  onEnterImmersive?: () => void;
+  onExitImmersive?: () => void;
+  immersive?: boolean;
   onLoadRelatedArticles?: () => void;
   onNavigateArticle?: (articleId: string) => void;
   onOpenExplanation: () => void;
@@ -2387,8 +2390,8 @@ export function ArticleDetailPanel(props: {
       style={readerStyleFor(props.readerSettings)}
       aria-labelledby="reader-title"
     >
-      {props.article && props.onNavigateArticle ? (
-        <div className={styles.readerNavOverlay}>
+      {props.article && props.onNavigateArticle && props.immersive ? (
+        <div className={styles.readerNavOverlay} data-testid="immersive-nav">
           <button
             aria-label={t.reader.previousArticle}
             className={classNames(styles.readerNavButton, styles.readerNavPrevious)}
@@ -2482,9 +2485,32 @@ export function ArticleDetailPanel(props: {
         <article className={styles.reader} data-reader-theme={props.readerSettings.theme}>
           <header className={styles.readerHeader}>
             <div className={styles.readerHeaderActions}>
-              <button className={styles.secondaryButton} onClick={props.onBackToList} type="button">
-                {t.reader.backToList}
-              </button>
+              <div className={styles.readerHeaderActionsStart}>
+                <button className={styles.secondaryButton} onClick={props.onBackToList} type="button">
+                  {t.reader.backToList}
+                </button>
+                {props.immersive ? (
+                  <button
+                    className={classNames(styles.immersiveButton, styles.readerImmersiveToggle)}
+                    data-testid="reader-exit-immersive"
+                    onClick={props.onExitImmersive}
+                    title={t.reader.exitImmersive}
+                    type="button"
+                  >
+                    {t.reader.exitImmersive}
+                  </button>
+                ) : props.onEnterImmersive ? (
+                  <button
+                    className={classNames(styles.secondaryButton, styles.readerImmersiveToggle)}
+                    data-testid="reader-enter-immersive"
+                    onClick={props.onEnterImmersive}
+                    title={t.reader.enterImmersive}
+                    type="button"
+                  >
+                    {t.reader.enterImmersive}
+                  </button>
+                ) : null}
+              </div>
               {originalArticleUrl && !props.isOffline ? (
                 <a
                   className={styles.secondaryButton}

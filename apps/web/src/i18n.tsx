@@ -1248,6 +1248,8 @@ export const zhCN = {
   reader: {
     originalLink: "原文",
     backToList: "返回列表",
+    enterImmersive: "进入沉浸阅读",
+    exitImmersive: "退出沉浸阅读",
     previousArticle: "上一篇",
     nextArticle: "下一篇",
     reload: "重新加载",
@@ -2739,6 +2741,8 @@ export const enUS = {
   reader: {
     originalLink: "Original",
     backToList: "Back to list",
+    enterImmersive: "Enter focus reading",
+    exitImmersive: "Exit focus reading",
     previousArticle: "Previous article",
     nextArticle: "Next article",
     reload: "Reload",
@@ -4225,6 +4229,8 @@ export const jaJP = {
   reader: {
     originalLink: "原文",
     backToList: "一覧に戻る",
+    enterImmersive: "没入読書を開く",
+    exitImmersive: "没入読書を閉じる",
     previousArticle: "前の記事",
     nextArticle: "次の記事",
     reload: "再読み込み",
