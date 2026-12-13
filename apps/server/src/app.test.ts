@@ -2365,6 +2365,33 @@ describe("server API vertical slice", () => {
     }
   });
 
+  it("counts disabled feeds in setup but excludes the last soft-deleted feed", async () => {
+    const db = createEmptyDatabase();
+    const feeds = new SqliteFeedRepository(db);
+    const app = buildRealServer({ db, logger: false, cookieSecure: false });
+    try {
+      const setup = await postJson(app, "/api/auth/setup", {
+        username: "Test", password: "test-password", telemetryEnabled: false
+      });
+      const cookie = cookieHeaderFromSetCookie(setup.headers["set-cookie"]);
+      const status = async () => {
+        const response = await app.inject({ method: "GET", url: "/api/setup/status", headers: { cookie } });
+        expect(response.statusCode).toBe(200);
+        return response.json().data;
+      };
+      feeds.upsert({ id: "off", title: "Off", feedUrl: "https://example.com/off.xml", enabled: false });
+      expect(await status()).toMatchObject({ hasFeeds: true, sourcesCompleted: true });
+      expect(feeds.softDelete("off", Date.now())).toBe(true);
+      expect(await status()).toMatchObject({ hasFeeds: false, sourcesCompleted: false });
+      const skipped = await injectJsonWithCookie(app, "POST", "/api/setup/sources/skip", cookie, {});
+      expect(skipped.statusCode).toBe(200);
+      expect(await status()).toEqual(skipped.json().data);
+    } finally {
+      await app.close();
+      db.close();
+    }
+  });
+
   it("reports setup status with existing undeleted feeds", async () => {
     const db = createEmptyDatabase();
     const feedRepository = new SqliteFeedRepository(db);

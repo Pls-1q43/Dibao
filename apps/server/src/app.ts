@@ -1981,7 +1981,7 @@ export function buildServer(options: BuildServerOptions = {}) {
     }
   });
 
-  function currentSetupStatus() {
+  function currentSetupStatus(useExistence = false) {
     const coreMigrationStatus = coreDatabaseMigrationService.getStatus();
     if (coreMigrationStatus.blocking) {
       return {
@@ -1996,7 +1996,9 @@ export function buildServer(options: BuildServerOptions = {}) {
       };
     }
 
-    const hasFeeds = feeds.list().length > 0;
+    const hasFeeds = useExistence
+      ? db.prepare("select 1 from feeds where deleted_at is null limit 1").get() !== undefined
+      : feeds.list().length > 0;
     const sourcesCompleted = hasFeeds || settings.getJson("setup.sources.completed") === true;
     return {
       data: getSetupStatus(
@@ -2015,7 +2017,7 @@ export function buildServer(options: BuildServerOptions = {}) {
     };
   }
 
-  app.get("/api/setup/status", async () => currentSetupStatus());
+  app.get("/api/setup/status", async () => currentSetupStatus(true));
   app.post("/api/setup/sources/skip", async () => {
     settings.setJson("setup.sources.completed", true, options.now?.() ?? Date.now());
     return currentSetupStatus();
