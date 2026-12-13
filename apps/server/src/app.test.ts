@@ -2368,7 +2368,9 @@ describe("server API vertical slice", () => {
   it("counts disabled feeds in setup but excludes the last soft-deleted feed", async () => {
     const db = createEmptyDatabase();
     const feeds = new SqliteFeedRepository(db);
-    const app = buildRealServer({ db, logger: false, cookieSecure: false });
+    // Setup reconciles official plugins on each call. Hold updatedAt constant across POST and GET.
+    const now = 1_796_500_000_000;
+    const app = buildRealServer({ db, logger: false, cookieSecure: false, now: () => now });
     try {
       const setup = await postJson(app, "/api/auth/setup", {
         username: "Test", password: "test-password", telemetryEnabled: false
@@ -2379,9 +2381,9 @@ describe("server API vertical slice", () => {
         expect(response.statusCode).toBe(200);
         return response.json().data;
       };
-      feeds.upsert({ id: "off", title: "Off", feedUrl: "https://example.com/off.xml", enabled: false });
+      feeds.upsert({ id: "off", title: "Off", feedUrl: "https://example.com/off.xml", enabled: false, now });
       expect(await status()).toMatchObject({ hasFeeds: true, sourcesCompleted: true });
-      expect(feeds.softDelete("off", Date.now())).toBe(true);
+      expect(feeds.softDelete("off", now)).toBe(true);
       expect(await status()).toMatchObject({ hasFeeds: false, sourcesCompleted: false });
       const skipped = await injectJsonWithCookie(app, "POST", "/api/setup/sources/skip", cookie, {});
       expect(skipped.statusCode).toBe(200);
