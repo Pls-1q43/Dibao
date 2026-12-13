@@ -254,6 +254,14 @@ export class SqliteVecVectorStore implements VectorStore {
   }
 
   listCosineUpgradePlans(): VectorIndexUpgradePlan[] {
+    // A single vector commit changes all three counts. Compare them in one snapshot.
+    if (this.db.inTransaction) {
+      return this.#readCosineUpgradePlans();
+    }
+    return this.db.transaction(() => this.#readCosineUpgradePlans()).deferred();
+  }
+
+  #readCosineUpgradePlans(): VectorIndexUpgradePlan[] {
     if (
       !this.tableExists("embedding_indexes") ||
       !this.tableExists("article_embeddings") ||

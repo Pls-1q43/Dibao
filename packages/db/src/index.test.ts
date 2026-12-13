@@ -1,6 +1,7 @@
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import Database from "better-sqlite3";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   SqliteArticleFtsIndex,
@@ -1549,6 +1550,41 @@ describe("db package", () => {
         limit: 2
       });
       expect(rebuilt[0]?.articleId).toBe("article_ai_local");
+    } finally {
+      db.close();
+    }
+  });
+
+  it("takes one deferred snapshot for vector planning and leaves the caller's transaction intact", () => {
+    const boundaries: string[] = [];
+    const db = new Database(":memory:", {
+      verbose(sql) {
+        if (/^(begin|commit|rollback|savepoint|release)\b/i.test(String(sql))) {
+          boundaries.push(String(sql).toUpperCase());
+        }
+      }
+    });
+    try {
+      db.exec(`
+        create table embedding_indexes(id, dimension, table_name, created_at);
+        create table article_embeddings(embedding_index_id);
+        create table article_vector_rows(embedding_index_id);
+      `);
+      const store = new SqliteVecVectorStore(db);
+      expect(store.listCosineUpgradePlans()).toEqual([]);
+      expect(boundaries).toEqual(["BEGIN DEFERRED", "COMMIT"]);
+      db.exec("insert into embedding_indexes values ('broken', 2, 'not safe', 1)");
+      expect(() => store.listCosineUpgradePlans()).toThrow("Unsafe sqlite-vec table name");
+      expect(db.inTransaction).toBe(false);
+      db.transaction(() => {
+        boundaries.length = 0;
+        expect(() => store.listCosineUpgradePlans()).toThrow("Unsafe sqlite-vec table name");
+        expect(db.inTransaction).toBe(true);
+        db.exec("delete from embedding_indexes");
+        expect(store.listCosineUpgradePlans()).toEqual([]);
+        expect(boundaries).toEqual([]);
+      })();
+      expect(db.inTransaction).toBe(false);
     } finally {
       db.close();
     }
