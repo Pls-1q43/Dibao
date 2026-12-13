@@ -2980,7 +2980,7 @@ export function buildServer(options: BuildServerOptions = {}) {
     }
 
     return {
-      data: feeds.list(input).map(mapFeed)
+      data: feeds.listForReader(input).map(mapFeed)
     };
   });
 

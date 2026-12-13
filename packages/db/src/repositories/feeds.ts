@@ -73,7 +73,11 @@ export class SqliteFeedRepository implements FeedRepository {
     return row ? this.mapFeed(row) : null;
   }
 
-  list(input: FeedListInput = {}): FeedRow[] {
+  listForReader(input: FeedListInput): FeedRow[] {
+    return this.list(input, true);
+  }
+
+  list(input: FeedListInput = {}, useBoundedTtlSample = false): FeedRow[] {
     const conditions = ["deleted_at is null"];
     const params: unknown[] = [];
 
@@ -100,7 +104,7 @@ export class SqliteFeedRepository implements FeedRepository {
         `
       )
       .all(...params) as FeedDbRow[];
-    const refreshIntervals = this.refreshIntervalsForFeeds(rows);
+    const refreshIntervals = this.refreshIntervalsForFeeds(rows, useBoundedTtlSample);
     return rows.map((row) => this.mapFeed(row, refreshIntervals.get(row.id)));
   }
 
@@ -348,7 +352,7 @@ export class SqliteFeedRepository implements FeedRepository {
     );
   }
 
-  private refreshIntervalsForFeeds(feeds: FeedDbRow[]): Map<string, number> {
+  private refreshIntervalsForFeeds(feeds: FeedDbRow[], useBoundedTtlSample: boolean): Map<string, number> {
     const intervals = new Map<string, number>();
     const defaultIntervalFeeds: FeedDbRow[] = [];
 
@@ -368,7 +372,25 @@ export class SqliteFeedRepository implements FeedRepository {
     const placeholders = defaultIntervalFeeds.map(() => "(?)").join(", ");
     const rows = this.db
       .prepare(
-        `
+        useBoundedTtlSample ? `
+          with feed_ids(id) as (
+            values ${placeholders}
+          )
+          select fi.id as feedId, coalesce(a.published_at, a.discovered_at) as timestamp
+          from feed_ids fi
+          cross join articles a
+          where a.rowid in (
+            select recent.rowid
+            from articles recent
+            where recent.feed_id = fi.id
+              and recent.deleted_at is null
+              and recent.status != 'deleted'
+              and coalesce(recent.published_at, recent.discovered_at) is not null
+            order by coalesce(recent.published_at, recent.discovered_at) desc
+            limit ?
+          )
+          order by feedId, timestamp desc
+        ` : `
           with feed_ids(id) as (
             values ${placeholders}
           ),

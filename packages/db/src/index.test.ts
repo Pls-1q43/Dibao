@@ -1077,6 +1077,54 @@ describe("db package", () => {
     }
   });
 
+  it("keeps reader feed rows identical to scheduler rows when sampling recent timestamps", () => {
+    const db = openDatabase(":memory:", { migrate: true });
+    try {
+      const feeds = new SqliteFeedRepository(db);
+      const articles = new SqliteArticleRepository(db);
+      const hour = 3_600_000;
+      expect(feeds.listForReader({})).toEqual([]);
+      new SqliteFeedFolderRepository(db).upsert({ id: "group", title: "Group" });
+      for (const id of ["auto", "fixed", "empty", "disabled", "gone"]) {
+        feeds.upsert({
+          id, title: id === "auto" ? "SAME" : "same", feedUrl: `https://example.com/${id}`,
+          folderId: id === "auto" || id === "disabled" ? "group" : null,
+          enabled: id !== "disabled", now: 1
+        });
+        feeds.recordFetchSuccess(id, 200 * hour);
+        if (id === "empty") continue;
+        for (let i = 0; i < 26; i++) {
+          const key = `${id}_${i}`;
+          const time = (i < 4 ? i : 50 + 2 * Math.min(i, 22)) * hour;
+          articles.upsert({
+            id: key, feedId: id, url: `https://example.com/${key}`, title: key, dedupeKey: key,
+            publishedAt: i % 2 ? time : null, discoveredAt: time, now: time
+          });
+        }
+      }
+      db.exec(`
+        update feeds set fetch_interval_minutes = 15 where id = 'fixed';
+        update articles set status = 'deleted', published_at = 990000000 where id = 'auto_25';
+        update articles set deleted_at = 1, published_at = 980000000 where id = 'auto_24';
+      `);
+      feeds.softDelete("gone", 201 * hour);
+      feeds.recordFetchFailure("disabled", "unavailable", 201 * hour);
+      for (const folderId of [undefined, null, "group", "absent"]) {
+        for (const enabled of [undefined, true, false]) {
+          const filter = { ...(folderId !== undefined && { folderId }), ...(enabled !== undefined && { enabled }) };
+          expect(feeds.listForReader(filter)).toEqual(feeds.list(filter));
+        }
+      }
+      const rows = feeds.listForReader({});
+      expect(rows.map((row) => row.id)).toEqual(["auto", "disabled", "empty", "fixed"]);
+      expect(rows[0]?.nextRefreshAt).toBe(202 * hour);
+      expect(rows[2]?.nextRefreshAt).toBe(201 * hour);
+      expect(rows[3]?.nextRefreshAt).toBe(200 * hour + 15 * 60_000);
+    } finally {
+      db.close();
+    }
+  });
+
   it("derives feed next refresh times from recent article frequency", () => {
     const db = openDatabase(tempDatabasePath(), { migrate: true });
     try {
