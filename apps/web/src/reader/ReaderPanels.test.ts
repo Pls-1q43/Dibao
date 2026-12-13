@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   measuredVirtualArticleWindow,
+  progressFromReaderScroll,
   safeOriginalArticleUrl,
   scrolledPastArticleIdsForIgnoreTelemetry
 } from "./ReaderPanels.js";
@@ -141,5 +142,34 @@ describe("measured article list virtualization", () => {
 
     expect(window.totalHeight).toBe(420);
     expect(window.endIndex).toBe(2);
+  });
+});
+
+
+describe("reader progress on the committed body", () => {
+  it("does not treat the next article's collapsed preview or a reset event as read", () => {
+    const viewport = { scrollTop: 0, scrollHeight: 726, clientHeight: 726 };
+    const previous = { articleId: "a", viewport, top: 12946 };
+    expect(progressFromReaderScroll(null, "b", viewport)).toBeNull();
+    expect(progressFromReaderScroll(previous, "b", viewport)).toBeNull();
+    expect(previous.top).toBe(12946);
+    const current = { articleId: "b", viewport, top: 0 };
+    viewport.scrollHeight = 42150;
+    expect(progressFromReaderScroll(current, "b", viewport)).toBeNull();
+    viewport.scrollTop = 10200;
+    expect(progressFromReaderScroll(current, "b", viewport)).toBeCloseTo(0.2592);
+  });
+
+  it("samples the first movement of a real short body and ignores replacement layout at the same position", () => {
+    const viewport = { scrollTop: 0, scrollHeight: 780, clientHeight: 726 };
+    const current = { articleId: "b", viewport, top: 0 };
+    expect(progressFromReaderScroll(current, "b", { ...viewport, scrollTop: 40 })).toBeNull();
+    expect(progressFromReaderScroll(current, "b", viewport)).toBeNull();
+    viewport.scrollTop = 54;
+    expect(progressFromReaderScroll(current, "b", viewport)).toBe(1);
+    viewport.scrollHeight = 726;
+    viewport.scrollTop = 0;
+    expect(progressFromReaderScroll(current, "b", viewport)).toBeNull();
+    expect(current.top).toBe(0);
   });
 });

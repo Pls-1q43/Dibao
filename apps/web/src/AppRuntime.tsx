@@ -69,6 +69,7 @@ import {
   unreadCountWithKnownLocalStates,
   unreadCountAfterStateChange
 } from "./articleListState.js";
+import { OnlineReaderState } from "./onlineReaderState.js";
 import styles from "./design-system/AppShell/AppShell.module.css";
 import { FeedManagementWorkspace } from "./FeedManagementPanel.js";
 import {
@@ -87,7 +88,7 @@ import {
   storeTelemetryPreference
 } from "./telemetry.js";
 import { PwaStatusBanner, SetupWelcomePanel, AuthGatePanel, DerivedDataUpgradePanel, SetupSourcesPanel, SetupOptionalPluginsPanel } from "./setup/SetupPanels.js";
-import { FeedPanel, ArticleListPanel, SearchResultsPanel, ArticleDetailPanel, ArticleExplanationDialog, NavigationIcon, ActionIcon, type OfflineReaderStatus, type PluginActionButton, type PluginActionContext, type ReaderDiscoveryPanelState } from "./reader/ReaderPanels.js";
+import { FeedPanel, ArticleListPanel, SearchResultsPanel, ArticleDetailPanel, ArticleExplanationDialog, NavigationIcon, ActionIcon, type OfflineReaderStatus, type PluginActionButton, type PluginActionContext, type ReaderDiscoveryPanelState, type ReaderArticleDetail } from "./reader/ReaderPanels.js";
 import {
   activateOfflineImageScope,
   cacheOnlineArticleDetail,
@@ -346,9 +347,10 @@ function delay(ms: number): Promise<void> {
   return new Promise((resolve) => window.setTimeout(resolve, ms));
 }
 
-function articleDetailPlaceholder(article: ArticleListItem): ArticleDetail {
+function articleDetailPlaceholder(article: ArticleListItem): ReaderArticleDetail {
   return {
     ...article,
+    readerListPreview: true,
     contentHtml: null,
     contentText: article.summary,
     extractionStatus: "pending",
@@ -468,7 +470,7 @@ export function App() {
   const [selectedArticleId, setSelectedArticleId] = useState<string | null>(
     initialRoute.articleId
   );
-  const [articleDetail, setArticleDetail] = useState<ArticleDetail | null>(null);
+  const [articleDetail, setArticleDetail] = useState<ReaderArticleDetail | null>(null);
   const [relatedDiscovery, setRelatedDiscovery] =
     useState<ReaderDiscoveryPanelState>(idleDiscoveryState);
   const [personalizedDiscovery, setPersonalizedDiscovery] =
@@ -570,6 +572,11 @@ export function App() {
   const selectedArticleIdRef = useRef<string | null>(selectedArticleId);
   const articleStateById = useRef(new Map<string, ArticleState>(initialArticleStateOverlay.states));
   const articleStateVersions = useRef(new Map<string, number>());
+  const onlineReaderState = useRef(new OnlineReaderState());
+  const onlineOpenAttempts = useRef(new Map<string, object>());
+  const onlineOpenVisit = useRef<{ articleId: string | null; attempted: boolean; failed: boolean }>({
+    articleId: null, attempted: false, failed: false
+  });
   const locallyUpdatedArticleIds = useRef(
     new Set<string>(initialArticleStateOverlay.locallyUpdatedIds)
   );
@@ -722,6 +729,7 @@ export function App() {
   }
 
   function clearLocalArticleStates() {
+    onlineReaderState.current.discardOpens();
     articleStateById.current.clear();
     locallyUpdatedArticleIds.current.clear();
     clearArticleStateOverlay();
@@ -907,6 +915,7 @@ export function App() {
     setNotice(null);
     if (!preserveOfflineSession) {
       authSessionVersion.current += 1;
+      onlineReaderState.current.clear();
       articleStateVersions.current.clear();
       offlineReauthenticationScope.current = null;
       setOfflineScope(null);
@@ -930,6 +939,8 @@ export function App() {
     }
     hasLoadedSettingsForSession.current = false;
     hasAppliedDefaultHomeViewForSession.current = hasExplicitUrlPageIntent.current;
+    onlineOpenAttempts.current.clear();
+    onlineOpenVisit.current = { articleId: null, attempted: false, failed: false };
     openedArticleIds.current.clear();
     ignoredArticleIds.current.clear();
     ignoredArticleQueue.current = [];
@@ -985,6 +996,9 @@ export function App() {
     applySettings(profile.settings ?? defaultAppSettings);
     setIsSettingsLoading(false);
     setLastConnectedAt(profile.lastConnectedAt ?? null);
+    // Cold resume can race an offline offer already reading the cache.
+    offlinePromptRequestId.current += 1;
+    setOfflineModePrompt(null);
     setIsUsingOfflineData(true);
     setOfflineConnectionMode(snapshot ? mode : "empty");
     setOfflineSummary(summary);
@@ -2461,22 +2475,25 @@ export function App() {
       setIsSourceDrawerOpen(false);
 
       const currentPage = appPageRef.current;
+      const nextSearchForm = route.page.type === "search" ? searchFormFromLocation() : null;
+      const hasNextSearch =
+        nextSearchForm !== null &&
+        (nextSearchForm.q.trim().length > 0 || isRelatedSearchForm(nextSearchForm));
       if (
         currentPage.type !== route.page.type ||
         (currentPage.type === "reader" &&
           route.page.type === "reader" &&
-          currentPage.view !== route.page.view)
+          currentPage.view !== route.page.view) ||
+        // Back to an empty search starts no replacement request to invalidate the old one.
+        (nextSearchForm !== null && !hasNextSearch)
       ) {
         resetArticleListForPendingQuery();
       }
       setAppPage((current) => (sameAppPage(current, route.page) ? current : route.page));
-      if (route.page.type === "search") {
-        const nextSearchForm = searchFormFromLocation();
+      if (nextSearchForm) {
         setSearchForm(nextSearchForm);
         setSubmittedSearchForm(nextSearchForm);
-        setHasSubmittedSearch(
-          nextSearchForm.q.trim().length > 0 || isRelatedSearchForm(nextSearchForm)
-        );
+        setHasSubmittedSearch(hasNextSearch);
       }
       setSelectedArticleId(route.articleId);
       if (route.page.type === "reader" && supportsQuickFilters(route.page.view)) {
@@ -2522,6 +2539,14 @@ export function App() {
 
   useEffect(() => {
     let cancelled = false;
+    if (onlineOpenVisit.current.articleId !== selectedArticleId) {
+      onlineOpenVisit.current = { articleId: selectedArticleId, attempted: false, failed: false };
+    }
+    const visit = onlineOpenVisit.current;
+    if (isUsingOfflineData && onlineOpenAttempts.current.size > 0) {
+      onlineOpenAttempts.current.clear();
+      onlineReaderState.current.discardOpens();
+    }
 
     async function loadDetail(articleId: string) {
       const sessionVersion = authSessionVersion.current;
@@ -2542,7 +2567,46 @@ export function App() {
         articleStateById.current.get(articleId) ??
         listArticle?.state ??
         null;
-      if (!openedArticleIds.current.has(articleId)) {
+      if (!isUsingOfflineData) {
+        if (openedArticleIds.current.has(articleId)) {
+          visit.attempted = true;
+        } else if (!visit.attempted) {
+          visit.attempted = true;
+          openedArticleIds.current.add(articleId);
+          const tracked = onlineReaderState.current.begin(articleId, knownState, { kind: "open", at: Date.now() });
+          onlineOpenAttempts.current.set(articleId, tracked.receipt);
+          if (tracked.state) applyArticleState(articleId, tracked.state);
+          const ownsAttempt = () => sessionVersion === authSessionVersion.current &&
+            onlineOpenAttempts.current.get(articleId) === tracked.receipt;
+          const stillThisVisit = () => onlineOpenVisit.current === visit && selectedArticleIdRef.current === articleId;
+          void dibaoApi.postArticleAction(articleId, { type: "open", value: true })
+            .then((result) => {
+              if (!ownsAttempt()) return;
+              onlineOpenAttempts.current.delete(articleId);
+              markServerAvailable();
+              const state = onlineReaderState.current.finish(
+                tracked.receipt, articleStateById.current.get(articleId), { kind: "confirmed", state: result.state }
+              );
+              if (state) applyArticleState(articleId, state);
+            }, async (error) => {
+              if (!ownsAttempt()) return;
+              onlineOpenAttempts.current.delete(articleId);
+              openedArticleIds.current.delete(articleId);
+              const state = onlineReaderState.current.finish(
+                tracked.receipt,
+                articleStateById.current.get(articleId),
+                { kind: error instanceof ApiRequestError && error.code === "DATABASE_BUSY" ? "rejected" : "unconfirmed" }
+              );
+              if (state) applyArticleState(articleId, state);
+              if (!stillThisVisit()) return;
+              visit.failed = true;
+              await offerOfflineModeForError(error);
+              if (sessionVersion === authSessionVersion.current && stillThisVisit()) {
+                setArticleActionError(t.actions.errors.open);
+              }
+            });
+        }
+      } else if (!openedArticleIds.current.has(articleId)) {
         openedArticleIds.current.add(articleId);
         const openedState = knownState ? optimisticOpenedState(knownState) : null;
         if (openedState) applyArticleState(articleId, openedState);
@@ -2593,11 +2657,15 @@ export function App() {
         const overlayState = locallyUpdatedArticleIds.current.has(articleId)
           ? articleStateById.current.get(articleId)
           : null;
-        const detailWithKnownState = overlayState ? { ...detail, state: overlayState } : detail;
         if (!cancelled) {
-          articleStateById.current.set(articleId, detailWithKnownState.state);
-          setArticleDetail(detailWithKnownState);
-          setArticleActionError(null);
+          const initialOpenState = !isUsingOfflineData && !overlayState
+            ? onlineReaderState.current.receiveInitialDetail(articleId, detail.state)
+            : null;
+          const state = overlayState ?? initialOpenState;
+          if (initialOpenState) applyArticleState(articleId, initialOpenState);
+          articleStateById.current.set(articleId, state ?? detail.state);
+          setArticleDetail(state ? { ...detail, state } : detail);
+          if (!visit.failed) setArticleActionError(null);
           setIsDetailLoading(false);
         }
       } catch (error) {
@@ -3761,6 +3829,7 @@ export function App() {
         type: "search",
         ...articleQueryFor(submittedSearchForm.sourceSelection),
         q: submittedSearchForm.q.trim(),
+        searchScope: submittedSearchForm.fullText ? "full_text" : "default",
         state: submittedSearchForm.state,
         from: submittedSearchForm.from || null,
         to: submittedSearchForm.to || null
@@ -3946,7 +4015,13 @@ export function App() {
     } else if (shouldDiscardPersonalizedRelated) {
       discardPersonalizedRelated(article.id);
     }
-    const nextState = optimisticStateForArticleAction(intent, previousState);
+    const tracked = !isUsingOfflineData && intent === "favorite"
+      ? onlineReaderState.current.begin(article.id, previousState, {
+          kind: "favorite",
+          value: !previousState.favorited
+        })
+      : null;
+    const nextState = tracked?.state ?? optimisticStateForArticleAction(intent, previousState);
     applyArticleState(article.id, nextState);
     const request = requestForArticleAction(intent, previousState);
 
@@ -3966,7 +4041,10 @@ export function App() {
       );
       if (sessionVersion !== authSessionVersion.current) return;
       markServerAvailable();
-      applyArticleState(article.id, result.state);
+      const confirmedState = tracked ? onlineReaderState.current.finish(
+        tracked.receipt, articleStateById.current.get(article.id), { kind: "confirmed", state: result.state }
+      ) : result.state;
+      if (confirmedState) applyArticleState(article.id, confirmedState);
       if (shouldLoadPersonalizedRelated) {
         confirmPersonalizedRelatedLike(article.id);
       }
@@ -3977,7 +4055,12 @@ export function App() {
       if (sessionVersion !== authSessionVersion.current) return;
       if (!isUsingOfflineData) await offerOfflineModeForError(error);
       if (sessionVersion !== authSessionVersion.current) return;
-      applyArticleState(article.id, previousState);
+      const restoredState = tracked ? onlineReaderState.current.finish(
+        tracked.receipt,
+        articleStateById.current.get(article.id),
+        { kind: error instanceof ApiRequestError && error.code === "DATABASE_BUSY" ? "rejected" : "unconfirmed" }
+      ) : previousState;
+      if (restoredState) applyArticleState(article.id, restoredState);
       if (shouldLoadPersonalizedRelated) {
         discardPersonalizedRelated(article.id);
       }
@@ -4133,8 +4216,11 @@ export function App() {
     const previousState =
       articleStateById.current.get(articleId) ??
       (articleDetail?.id === articleId ? articleDetail.state : null);
+    const tracked = previousState && !isUsingOfflineData && !options.keepalive
+      ? onlineReaderState.current.begin(articleId, previousState, { kind: "progress", progress })
+      : null;
     if (previousState) {
-      applyArticleState(articleId, optimisticReadProgressState(previousState, progress));
+      applyArticleState(articleId, tracked?.state ?? optimisticReadProgressState(previousState, progress));
     }
     if (
       progress >= 0.5 &&
@@ -4173,9 +4259,20 @@ export function App() {
       const result = await dibaoApi.postArticleAction(articleId, request);
       if (sessionVersion !== authSessionVersion.current) return;
       markServerAvailable();
-      applyArticleState(articleId, result.state);
+      const confirmedState = tracked ? onlineReaderState.current.finish(
+        tracked.receipt, articleStateById.current.get(articleId), { kind: "confirmed", state: result.state }
+      ) : result.state;
+      if (confirmedState) applyArticleState(articleId, confirmedState);
     } catch (error) {
-      if (!isUsingOfflineData) await offerOfflineModeForError(error);
+      if (tracked && sessionVersion === authSessionVersion.current) {
+        // Completing a read can have a separate follow-up write. An error does
+        // not tell this client that the original progress transaction rolled back.
+        const restoredState = onlineReaderState.current.finish(
+          tracked.receipt, articleStateById.current.get(articleId), { kind: "unconfirmed" }
+        );
+        if (restoredState) applyArticleState(articleId, restoredState);
+      }
+      if (!isUsingOfflineData && sessionVersion === authSessionVersion.current) await offerOfflineModeForError(error);
       if (options.requireSuccess) throw error;
       // Automatic reading telemetry should never interrupt the reader surface.
     }
@@ -5045,14 +5142,14 @@ export function App() {
           >
             <SearchResultsPanel
               articleError={articleError}
-              articleLoadingNotice={articleLoadingNotice}
+              articleLoadingNotice={hasSubmittedSearch ? articleLoadingNotice : null}
               articles={articles}
               feedFolders={feedFolders}
               feeds={feeds}
               form={searchForm}
               hasSubmitted={hasSubmittedSearch}
               infiniteArticleLoading={appSettings.behavior.infiniteArticleLoading}
-              isArticlesLoading={isArticlesLoading}
+              isArticlesLoading={hasSubmittedSearch && isArticlesLoading}
               isMarkingScopeRead={isMarkingScopeRead}
               isLoadingMore={isLoadingMoreArticles}
               loadMoreError={loadMoreError}

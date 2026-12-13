@@ -1050,8 +1050,7 @@ export function buildServer(options: BuildServerOptions = {}) {
         return results;
       }
     },
-    removeReadLaterOnReadComplete: () =>
-      settingsService.getSettings().behavior.removeReadLaterOnReadComplete,
+    removeReadLaterOnReadComplete: () => settingsService.getRemoveReadLaterOnReadComplete(),
     now: options.now
   });
   const feedManagementService = new FeedManagementService({
@@ -6566,6 +6565,15 @@ function parseReaderCommandSearchScope(
     };
   }
 
+  const searchScope = scope.searchScope;
+  if (searchScope !== undefined && searchScope !== "default" && searchScope !== "full_text") {
+    return {
+      ok: false,
+      message: "searchScope must be default or full_text",
+      details: { field: "scope.searchScope" }
+    };
+  }
+
   const source = parseReaderCommandSource(scope);
   if (!source.ok) {
     return source;
@@ -6611,6 +6619,7 @@ function parseReaderCommandSearchScope(
     scope: {
       type: "search",
       query,
+      ...(searchScope !== undefined ? { searchScope } : {}),
       state: state ?? "all",
       ...(typeof from === "number" ? { from } : {}),
       ...(typeof to === "number" ? { to } : {}),

@@ -365,6 +365,7 @@ export type ReaderCommandScope =
   | {
       type: "search";
       q: string;
+      searchScope?: "default" | "full_text";
       feedId?: string | null;
       folderId?: string | null;
       from?: string | null;

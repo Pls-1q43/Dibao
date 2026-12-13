@@ -9406,6 +9406,62 @@ describe("server API vertical slice", () => {
     }
   });
 
+  it("previews and marks only the submitted search mode, defaulting legacy commands to title and summary", async () => {
+    const db = createEmptyDatabase();
+    const feeds = new SqliteFeedRepository(db);
+    const articles = new SqliteArticleRepository(db);
+    const app = buildServer({ db, logger: false, now: () => 8000 });
+    const endpoint = "/api/reader/commands/mark-scope-read";
+    try {
+      feeds.upsert({ id: "scope_feed", title: "Scope Feed", feedUrl: "https://example.com/scope.xml", now: 1000 });
+      for (const [id, title, summary, body] of [
+        ["scope_title", "Plumwatch", "A plain summary", "A plain body"],
+        ["scope_summary", "A plain title", "Plumwatch", "A plain body"],
+        ["scope_body", "Another title", "A plain summary", "Plumwatch and 这是月蚀简报的正文。"]
+      ]) {
+        articles.upsert({ id, feedId: "scope_feed", url: `https://example.com/${id}`, title, summary, dedupeKey: id, now: 1000 });
+        articles.upsertContent({ articleId: id, contentText: body, extractionStatus: "success", now: 1000 });
+      }
+      const scope = { type: "search", q: "plumwatch", feedId: "scope_feed", state: "unread" };
+      for (const value of [null, "", "full", 1, true, ["full_text"], {}]) {
+        for (const path of [endpoint, `${endpoint}/preview`]) {
+          const rejected = await postJson(app, path, { scope: { ...scope, searchScope: value } });
+          expect(rejected.statusCode).toBe(400);
+          expect(rejected.json().error).toMatchObject({ code: "VALIDATION_ERROR", details: { field: "scope.searchScope" } });
+        }
+      }
+      expect(countTable(db, "reader_command_events")).toBe(0);
+      expect(getArticleStateRow(db, "scope_title")).toBeUndefined();
+      expect(getArticleStateRow(db, "scope_summary")).toBeUndefined();
+      expect(getArticleStateRow(db, "scope_body")).toBeUndefined();
+
+      const preview = (part: Record<string, unknown>) => postJson(app, `${endpoint}/preview`, { scope: { ...scope, ...part } });
+      const mark = (part: Record<string, unknown>) => postJson(app, endpoint, { scope: { ...scope, ...part } });
+      const plenary = await preview({ searchScope: "full_text" });
+      expect(plenary.statusCode).toBe(200);
+      expect(plenary.json().data.markedReadCount).toBe(3);
+      expect((await preview({})).json().data.markedReadCount).toBe(2);
+      const defaultWrite = await mark({});
+      expect(defaultWrite.statusCode).toBe(200);
+      expect(defaultWrite.json().data.markedReadCount).toBe(2);
+      expect(getArticleStateRow(db, "scope_title")).toMatchObject({ readAt: 8000 });
+      expect(getArticleStateRow(db, "scope_summary")).toMatchObject({ readAt: 8000 });
+      expect(getArticleStateRow(db, "scope_body")).toBeUndefined();
+      expect((await preview({ searchScope: "default" })).json().data.markedReadCount).toBe(0);
+      expect((await preview({ q: "月蚀简报", searchScope: "full_text" })).json().data.markedReadCount).toBe(1);
+      const fullWrite = await mark({ q: "月蚀简报", searchScope: "full_text" });
+      expect(fullWrite.statusCode).toBe(200);
+      expect(fullWrite.json().data.markedReadCount).toBe(1);
+      expect(getArticleStateRow(db, "scope_body")).toMatchObject({ readAt: 8000 });
+      expect((await mark({ searchScope: "full_text" })).json().data.markedReadCount).toBe(0);
+      expect(countTable(db, "reader_command_events")).toBe(3);
+      expect(countTable(db, "behavior_events")).toBe(0);
+    } finally {
+      await app.close();
+      db.close();
+    }
+  });
+
   it("validates reader command scopes and protects the route when auth is required", async () => {
     const db = createFixtureDatabase();
     const app = buildServer({ db, logger: false });

@@ -43,21 +43,24 @@ type PreparedRecordArticleActionInput =
     Pick<RecordArticleActionInput, "progress" | "metadata">;
 
 export interface ArticleActionRepository {
-  clearReadLater(articleId: string, now: number): ArticleStateSnapshot | null;
-  record(input: RecordArticleActionInput): RecordArticleActionResult | null;
+  record(
+    input: RecordArticleActionInput,
+    readLaterRemovalAt?: () => number | undefined
+  ): RecordArticleActionResult | null;
   recordMany?(inputs: RecordArticleActionInput[]): Array<RecordArticleActionResult | null>;
 }
 
 export class SqliteArticleActionRepository implements ArticleActionRepository {
   private readonly recordTransaction: (
-    input: PreparedRecordArticleActionInput
+    input: PreparedRecordArticleActionInput,
+    readLaterRemovalAt?: () => number | undefined
   ) => RecordArticleActionResult | null;
   private readonly recordManyTransaction: (
     inputs: PreparedRecordArticleActionInput[]
   ) => Array<RecordArticleActionResult | null>;
 
   constructor(private readonly db: DibaoDatabase) {
-    this.recordTransaction = this.db.transaction((input) => {
+    this.recordTransaction = this.db.transaction((input, readLaterRemovalAt) => {
       if (!this.articleExists(input.articleId)) {
         return null;
       }
@@ -83,22 +86,30 @@ export class SqliteArticleActionRepository implements ArticleActionRepository {
       this.updateInteractionProjection(input, eventWeight);
       this.applyStateChange(input);
 
-      return {
-        state: this.getState(input.articleId),
-        eventId: input.eventId
-      };
+      let state = this.getState(input.articleId);
+      // Consult the live preference only for a saved article, once this
+      // transaction owns the write lock. The callback must use this connection.
+      const removalAt = state.readLater ? readLaterRemovalAt?.() : undefined;
+      if (removalAt !== undefined) {
+        this.clearReadLater(input.articleId, removalAt);
+        state = this.getState(input.articleId);
+      }
+      return { state, eventId: input.eventId };
     });
     this.recordManyTransaction = this.db.transaction((inputs: PreparedRecordArticleActionInput[]) =>
       inputs.map((input) => this.recordTransaction(input))
     );
   }
 
-  record(input: RecordArticleActionInput): RecordArticleActionResult | null {
+  record(
+    input: RecordArticleActionInput,
+    readLaterRemovalAt?: () => number | undefined
+  ): RecordArticleActionResult | null {
     return this.recordTransaction({
       ...input,
       now: input.now ?? Date.now(),
       eventId: input.eventId ?? randomUUID()
-    });
+    }, readLaterRemovalAt);
   }
 
   recordMany(inputs: RecordArticleActionInput[]): Array<RecordArticleActionResult | null> {
@@ -111,12 +122,7 @@ export class SqliteArticleActionRepository implements ArticleActionRepository {
     );
   }
 
-  clearReadLater(articleId: string, now: number): ArticleStateSnapshot | null {
-    if (!this.articleExists(articleId)) {
-      return null;
-    }
-
-    this.ensureStateRow(articleId, now);
+  private clearReadLater(articleId: string, now: number): void {
     this.db
       .prepare(
         `
@@ -126,8 +132,6 @@ export class SqliteArticleActionRepository implements ArticleActionRepository {
         `
       )
       .run(now, articleId);
-
-    return this.getState(articleId);
   }
 
   private articleExists(articleId: string): boolean {

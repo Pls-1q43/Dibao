@@ -508,6 +508,7 @@ export type ArticleScope =
   | {
       type: "search";
       query: string;
+      searchScope?: ArticleSearchInput["scope"];
       feedId?: string;
       folderId?: string;
       from?: number;

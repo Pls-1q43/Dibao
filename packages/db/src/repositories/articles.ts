@@ -1958,7 +1958,7 @@ function buildSearchUnreadCandidates(
     };
   }
 
-  const search = buildSearchHitsCte(query);
+  const search = buildSearchHitsCte(query, scope.searchScope);
   const conditions = [
     "a.deleted_at is null",
     "a.status != 'deleted'",
@@ -2611,7 +2611,7 @@ function buildSearchHitsCte(
 ): SearchHitsCte {
   const sanitizedFtsQuery = sanitizeFtsQuery(query);
   const useLikeFallback = sanitizedFtsQuery.length === 0 || containsHanScript(query);
-  const includeFullTextFallback = scope === "full_text";
+  const includeFullText = scope === "full_text";
   const ctes: string[] = [];
   const hitSources: string[] = [];
   const params: unknown[] = [];
@@ -2627,7 +2627,8 @@ function buildSearchHitsCte(
       )
     `);
     hitSources.push("select article_id, search_rank from fts_hits");
-    params.push(sanitizedFtsQuery);
+    // Apply the column filter to every term in the sanitized OR expression.
+    params.push(includeFullText ? sanitizedFtsQuery : `{title summary} : (${sanitizedFtsQuery})`);
   }
 
   if (useLikeFallback) {
@@ -2644,12 +2645,12 @@ function buildSearchHitsCte(
       from article_fts
       where title like ? escape '\\'
          or summary like ? escape '\\'
-         ${includeFullTextFallback ? "or content_text like ? escape '\\\\'" : ""}
+         ${includeFullText ? `or content_text like ? escape '\\'` : ""}
       )
     `);
     hitSources.push("select article_id, search_rank from like_hits");
     params.push(likeQuery, likeQuery, likeQuery, likeQuery);
-    if (includeFullTextFallback) {
+    if (includeFullText) {
       params.push(likeQuery);
     }
   }

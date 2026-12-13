@@ -12,7 +12,6 @@ const ARTICLE_ROW_ESTIMATED_HEIGHT = 164;
 const ARTICLE_ROW_OVERSCAN = 8;
 const ARTICLE_LIST_VIRTUALIZATION_THRESHOLD = 80;
 const PASSIVE_IGNORE_SCROLL_DELTA_PX = 24;
-const sanitizedArticleHtmlCache = new Map<string, string>();
 
 export type PluginActionButton = PluginContributions["actions"][number] & {
   pluginId: string;
@@ -2267,23 +2266,82 @@ function articleItemClassName(article: ArticleListItem, selectedArticleId: strin
   return status === "read" || status === "ignored" ? styles.articleItemRead : styles.articleItem;
 }
 
-const ArticleHtmlBody = memo(function ArticleHtmlBody(props: {
-  safeHtml: string | null;
+// UI provenance only. A successful detail can genuinely contain plain text
+// or only its summary; the list preview is a different kind of fallback.
+export type ReaderArticleDetail = ArticleDetail & { readerListPreview?: true };
+
+type ReaderProgressViewport = Pick<HTMLElement, "scrollTop" | "scrollHeight" | "clientHeight">;
+
+type ReaderProgressPosition = {
+  articleId: string;
+  viewport: ReaderProgressViewport;
+  top: number;
+};
+
+const ArticleHtmlBody = memo(function ArticleHtmlBody({
+  articleId, html, articleUrl, fallback, isListPreview, progressPosition
+}: {
+  articleId: string;
+  html: string | null;
+  articleUrl: ArticleDetail["url"];
   fallback: string;
+  isListPreview: boolean;
+  progressPosition: RefObject<ReaderProgressPosition | null>;
 }) {
-  if (props.safeHtml) {
+  const baseUrl = articleUrl ?? (typeof window === "undefined" ? undefined : window.location.origin);
+  const [result, setResult] = useState<{
+    articleId: string;
+    html: string;
+    baseUrl: typeof baseUrl;
+    safeHtml: string;
+  } | null>(null);
+
+  useEffect(() => {
+    setResult(null);
+    if (!html) return;
+
+    let cancelled = false;
+    const timeoutId = window.setTimeout(() => {
+      if (cancelled) return;
+      setResult({ articleId, html, baseUrl, safeHtml: sanitizeArticleHtml(html, baseUrl) });
+    }, 0);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timeoutId);
+    };
+  }, [articleId, html, baseUrl]);
+
+  // Effects run after commit. Never pair a previous result with the new title or revision,
+  // even on the first render before the previous timer is cleaned up.
+  const matchingResult = result?.articleId === articleId && result.html === html && result.baseUrl === baseUrl
+    ? result
+    : null;
+  const safeHtml = matchingResult?.safeHtml ?? null;
+  const ready = !isListPreview && (!html || matchingResult !== null);
+  const fallbackRevision = safeHtml ? null : fallback;
+  // The ref is attached at commit, after the matching DOM is installed. A
+  // different article, revision or base gets a new position, not the previous
+  // body's scroll accounting. Detaching it also covers the pending fallback.
+  const rememberBody = useCallback((node: HTMLDivElement | null) => {
+    const viewport = node?.closest<HTMLElement>('[data-testid="reader-scroll-container"]');
+    progressPosition.current = ready && viewport
+      ? { articleId, viewport, top: viewport.scrollTop }
+      : null;
+  }, [articleId, html, baseUrl, fallbackRevision, ready, progressPosition]);
+  if (safeHtml) {
     return (
       <div
         className={styles.readerBody}
-        dangerouslySetInnerHTML={{ __html: props.safeHtml }}
+        ref={rememberBody}
+        dangerouslySetInnerHTML={{ __html: safeHtml }}
         onErrorCapture={handleReaderMediaError}
       />
     );
   }
 
   return (
-    <div className={styles.readerBody}>
-      <p>{props.fallback}</p>
+    <div className={styles.readerBody} ref={rememberBody}>
+      <p>{fallback}</p>
     </div>
   );
 });
@@ -2300,7 +2358,7 @@ function handleReaderMediaError(event: SyntheticEvent<HTMLDivElement>): void {
 
 export function ArticleDetailPanel(props: {
   actionError: string | null;
-  article: ArticleDetail | null;
+  article: ReaderArticleDetail | null;
   articleView: ArticleView;
   detailError: string | null;
   explanation: RankExplanation | null;
@@ -2340,7 +2398,7 @@ export function ArticleDetailPanel(props: {
 }) {
   const { t, formatArticleDate } = useI18n();
   const readerPanelRef = useRef<HTMLElement>(null);
-  const [safeHtml, setSafeHtml] = useState<string | null>(null);
+  const progressPosition = useRef<ReaderProgressPosition | null>(null);
   const sourceNotice = props.article ? contentSourceNotice(props.article, t) : null;
   const showReaderActions = useReaderActionVisibility(readerPanelRef, props.article?.id ?? null);
   const canExplainDetail = !props.isOffline && shouldLoadRankExplanation(props.articleView);
@@ -2349,38 +2407,9 @@ export function ArticleDetailPanel(props: {
   useReaderReadProgress({
     article: props.article,
     onReadProgress: props.onReadProgress,
-    scrollContainerRef: readerPanelRef
+    scrollContainerRef: readerPanelRef,
+    progressPosition
   });
-
-  useEffect(() => {
-    const article = props.article;
-    if (!article?.contentHtml) {
-      setSafeHtml(null);
-      return;
-    }
-
-    const cacheKey = `${article.id}:${article.contentHtml.length}:${article.url}`;
-    const cached = sanitizedArticleHtmlCache.get(cacheKey);
-    if (cached) {
-      setSafeHtml(cached);
-      return;
-    }
-
-    let cancelled = false;
-    setSafeHtml(null);
-    const timeoutId = window.setTimeout(() => {
-      const nextSafeHtml = sanitizeArticleHtml(article.contentHtml ?? "", article.url);
-      sanitizedArticleHtmlCache.set(cacheKey, nextSafeHtml);
-      if (!cancelled) {
-        setSafeHtml(nextSafeHtml);
-      }
-    }, 0);
-
-    return () => {
-      cancelled = true;
-      window.clearTimeout(timeoutId);
-    };
-  }, [props.article?.contentHtml, props.article?.id, props.article?.url]);
 
   return (
     <section
@@ -2562,8 +2591,12 @@ export function ArticleDetailPanel(props: {
           </header>
 
           <ArticleHtmlBody
+            articleId={props.article.id}
+            articleUrl={props.article.url}
+            isListPreview={props.article.readerListPreview === true}
+            progressPosition={progressPosition}
             fallback={props.article.contentText ?? props.article.summary ?? t.reader.noContent}
-            safeHtml={safeHtml}
+            html={props.article.contentHtml}
           />
           <ArticleActionControls
             actionError={null}
@@ -3433,6 +3466,7 @@ function useReaderReadProgress(props: {
     options?: ReadProgressPostOptions
   ) => void | Promise<void>;
   scrollContainerRef: RefObject<HTMLElement | null>;
+  progressPosition: RefObject<ReaderProgressPosition | null>;
 }) {
   const onReadProgressRef = useRef(props.onReadProgress);
 
@@ -3463,10 +3497,15 @@ function useReaderReadProgress(props: {
     };
 
     scrollContainer.scrollTop = 0;
+    const position = props.progressPosition.current;
+    if (position?.articleId === session.articleId && position.viewport === scrollContainer) {
+      position.top = scrollContainer.scrollTop;
+    }
 
     function handleScroll() {
       updateReadProgressActiveDuration(session);
-      const progress = progressForScrollContainer(scrollContainer);
+      const progress = progressFromReaderScroll(props.progressPosition.current, session.articleId, scrollContainer);
+      if (progress === null) return;
       const threshold = thresholdForProgress(progress);
       if (threshold) {
         session.highestReached = maxThreshold(session.highestReached, threshold);
@@ -3514,10 +3553,23 @@ function useReaderReadProgress(props: {
       flushReadProgress(session, true, onReadProgressRef.current);
       clearReadProgressTimer(session);
     };
-  }, [props.article?.id, props.scrollContainerRef]);
+  }, [props.article?.id, props.scrollContainerRef, props.progressPosition]);
 }
 
-function progressForScrollContainer(container: HTMLElement): number {
+export function progressFromReaderScroll(
+  body: ReaderProgressPosition | null, articleId: string, viewport: ReaderProgressViewport
+): number | null {
+  if (body?.articleId !== articleId || body.viewport !== viewport) return null;
+  const previous = body.top;
+  body.top = viewport.scrollTop;
+  // A reset event can arrive after the true body has already committed.
+  // The new revision starts at the recorded offset; only reading farther can
+  // cross a threshold. Native wheel, touch, keyboard and scrollbar all agree.
+  if (body.top <= previous) return null;
+  return progressForScrollContainer(viewport);
+}
+
+function progressForScrollContainer(container: ReaderProgressViewport): number {
   if (container.scrollHeight <= container.clientHeight) {
     return 1;
   }

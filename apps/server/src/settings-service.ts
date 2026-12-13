@@ -238,6 +238,10 @@ export class SettingsService {
     };
   }
 
+  getRemoveReadLaterOnReadComplete(): boolean {
+    return this.readBehaviorSettings().removeReadLaterOnReadComplete;
+  }
+
   updateSettings(body: unknown): UpdateSettingsResult {
     const patch = parseSettingsPatch(body);
     const now = this.now();

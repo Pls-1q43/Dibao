@@ -1287,6 +1287,7 @@ describe("web API client", () => {
     await api.markScopeRead({
       type: "search",
       q: "AI",
+      searchScope: "full_text",
       folderId: "folder_1",
       from: "2026-05-01",
       to: "2026-05-23",
@@ -1313,6 +1314,7 @@ describe("web API client", () => {
           scope: {
             type: "search",
             q: "AI",
+            searchScope: "full_text",
             folderId: "folder_1",
             from: "2026-05-01",
             to: "2026-05-23",

@@ -1178,9 +1178,10 @@ describe("db package", () => {
       expect(articles.findById("article_effective_content")?.contentHash).toBe(
         "full-content-hash"
       );
-      expect(articles.search({ query: "searchablehashmarker" }).items.map((item) => item.id)).toEqual([
-        "article_effective_content"
-      ]);
+      expect(articles.search({ query: "searchablehashmarker" }).items).toEqual([]);
+      expect(
+        articles.search({ query: "searchablehashmarker", scope: "full_text" }).items.map((item) => item.id)
+      ).toEqual(["article_effective_content"]);
     } finally {
       db.close();
     }
@@ -1754,7 +1755,7 @@ describe("db package", () => {
           feedId: "feed_search",
           title: "Release notes",
           summary: "Content match",
-          content: "This article discusses alpha launch experiments in detail.",
+          content: "This article discusses alpha launch experiments in detail. 这是潮间纪事的折页%_\\卷附录。",
           publishedAt: 2000
         },
         {
@@ -1762,7 +1763,7 @@ describe("db package", () => {
           feedId: "feed_search",
           title: "腾讯研究院发布报告",
           summary: "中文搜索 fixture",
-          content: "报告关注本地推荐系统。",
+          content: "报告关注本地推荐系统。对照折页%甲\\卷附录。",
           publishedAt: 3000
         },
         {
@@ -1883,8 +1884,17 @@ describe("db package", () => {
       expect(articles.search({ query: "report" }).items.map((article) => article.id)).toEqual([
         "article_title"
       ]);
-      expect(articles.search({ query: "experiments" }).items.map((article) => article.id)).toEqual([
-        "article_content"
+      for (const query of ["experiments", "潮间纪事", "折页%_\\卷", "%_\\"]) {
+        const defaultResult = articles.search({ query });
+        expect(defaultResult.items).toEqual([]);
+        expect(defaultResult.unreadCount).toBe(0);
+        const fullResult = articles.search({ query, scope: "full_text" });
+        expect(fullResult.items.map((article) => article.id)).toEqual(["article_content"]);
+        expect(fullResult.unreadCount).toBe(1);
+      }
+      // The second OR term must be scoped too, even though it follows punctuation.
+      expect(articles.search({ query: "report+experiments" }).items.map((article) => article.id)).toEqual([
+        "article_title"
       ]);
       expect(articles.search({ query: "腾讯" }).items.map((article) => article.id)).toEqual([
         "article_cjk"
@@ -1914,18 +1924,18 @@ describe("db package", () => {
         articles.search({ query: "alpha", state: "read" }).items.map((article) => article.id)
       ).toEqual(["article_read"]);
       expect(
-        articles.search({ query: "alpha", state: "unread", limit: 20 }).items.map((article) => article.id)
-      ).toEqual(["article_other_feed", "article_title", "article_content"]);
+        articles.search({ query: "alpha", state: "unread", sort: "latest", limit: 20 }).items.map((article) => article.id)
+      ).toEqual(["article_other_feed", "article_title"]);
       expect(
         articles.search({ query: "alpha", from: 1500, to: 4500, limit: 20 }).items.map((article) => article.id)
-      ).toEqual(["article_favorite", "article_content"]);
+      ).toEqual(["article_favorite"]);
 
       const firstPage = articles.search({ query: "alpha", limit: 1 });
       expect(firstPage.items).toHaveLength(1);
       expect(firstPage.nextOffset).toBe(1);
 
       expect(
-        articles.search({ query: "launch", sort: "relevance", limit: 2 }).items.map((article) => article.id)
+        articles.search({ query: "launch", scope: "full_text", sort: "relevance", limit: 2 }).items.map((article) => article.id)
       ).toEqual(["article_title", "article_content"]);
       expect(
         articles.search({ query: "alpha", sort: "latest", limit: 2 }).items.map((article) => article.id)
@@ -1933,6 +1943,7 @@ describe("db package", () => {
       expect(
         articles.search({
           query: "alpha",
+          scope: "full_text",
           sort: "recommended",
           rankContext: "ctx_search",
           limit: 2
@@ -1946,7 +1957,8 @@ describe("db package", () => {
           limit: 2
         }).items.map((article) => article.id)
       ).toEqual(["article_read", "article_favorite"]);
-      expect(articles.search({ query: "alpha" }).unreadCount).toBe(3);
+      expect(articles.search({ query: "alpha" }).unreadCount).toBe(2);
+      expect(articles.search({ query: "alpha", scope: "full_text" }).unreadCount).toBe(3);
       expect(articles.search({ query: "   " })).toEqual({
         items: [],
         nextOffset: null,
