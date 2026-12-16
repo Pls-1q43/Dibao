@@ -9,13 +9,13 @@ export class ReaderWrite {
   private readonly pending = new Map<string, Promise<unknown>>();
   constructor(private readonly db: DibaoDatabase) {}
 
-  run<T>(id: string, progress: boolean, record: () => T): T | Promise<T> {
+  run<T>(id: string, reserveWriter: boolean, record: () => T): T | Promise<T> {
     const prior = this.pending.get(id);
-    if (!prior && !progress) return record();
+    if (!prior && !reserveWriter) return record();
     const deadline = performance.now() + 250;
     const attempt = async () => {
       if (prior) await prior.catch(() => undefined);
-      if (!progress) return record();
+      if (!reserveWriter) return record();
       let last: unknown = Object.assign(new Error('Reader write busy'), { code: 'SQLITE_BUSY' });
       for (let delay = 4; performance.now() < deadline; delay = Math.min(32, delay * 2)) {
         const timeout = this.db.pragma('busy_timeout', { simple: true }) as number;

@@ -3649,7 +3649,7 @@ export function buildServer(options: BuildServerOptions = {}) {
 
       try {
         const startedAt = performance.now();
-        const result = await readerWrite.run(request.params.id, parsed.input.type === "read_progress", () =>
+        const result = await readerWrite.run(request.params.id, articleActions.usesImmediateWrite(parsed.input.type), () =>
           articleActionService.record({ articleId: request.params.id, ...parsed.input })
         );
         invalidateArticleExplanationCache(request.params.id);

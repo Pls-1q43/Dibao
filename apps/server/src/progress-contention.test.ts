@@ -5,6 +5,56 @@ import { openDatabase, SqliteArticleRepository, SqliteFeedRepository } from '@di
 import { expect, it } from 'vitest';
 import { buildServer } from './app.js';
 
+it('keeps open and favorite in order behind a short writer without replaying unkeyed actions', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'dibao-actions-'));
+  const file = join(root, 'case.sqlite');
+  const db = openDatabase(file, { migrate: true });
+  const writer = openDatabase(file);
+  const app = buildServer({ db, authRequired: true, logger: false, backgroundJobs: false,
+    recordForegroundActivity: false, cookieSecure: false, webDistDir: false, derivedUpgradeRunner: true });
+  try {
+    const setup = await app.inject({ method: 'POST', url: '/api/auth/setup',
+      payload: { username: 'TestReader', password: 'isolated-only-123' } });
+    const cookie = `dibao_session=${setup.cookies.find(c => c.name === 'dibao_session')!.value}`;
+    new SqliteFeedRepository(db).upsert({ id: 'f', title: 'Feed', feedUrl: 'http://127.0.0.1:1/f' });
+    new SqliteArticleRepository(db).upsert({ id: 'a', feedId: 'f', title: 'Test',
+      url: 'http://127.0.0.1:1/a', contentHash: 'h', dedupeKey: 'a' });
+    const send = (type: string, value = true) => app.inject({ method: 'POST',
+      url: '/api/articles/a/actions', headers: { cookie }, payload: { type, value } }).then(r => r);
+    const events = () => writer.prepare('select event_type, id from behavior_events order by rowid').all();
+    writer.exec('BEGIN IMMEDIATE');
+    const unlock = setTimeout(() => writer.exec('ROLLBACK'), 125);
+    const opening = send('open');
+    await new Promise(resolve => setTimeout(resolve, 10));
+    const saving = send('favorite');
+    const detail = await app.inject({ url: '/api/articles/a', headers: { cookie } });
+    const duringLock = writer.inTransaction;
+    const responses = await Promise.all([opening, saving]);
+    clearTimeout(unlock);
+    const results = responses.map(r => r.json());
+    expect(responses.map(r => r.statusCode), JSON.stringify(results.map(r => r.error?.code))).toEqual([200, 200]);
+    expect([detail.statusCode, duringLock]).toEqual([200, true]);
+    expect(results[0].data.state.favorited).toBe(false);
+    expect(results[1].data.state.favorited).toBe(true);
+    expect(events()).toEqual(['open', 'favorite'].map((event_type, i) => ({ event_type, id: results[i].data.eventId })));
+    await new Promise(resolve => setTimeout(resolve, 30));
+    writer.exec('BEGIN IMMEDIATE');
+    const rejected = await send('favorite', false);
+    writer.exec('ROLLBACK');
+    expect([rejected.statusCode, rejected.json().error.code]).toEqual([503, 'DATABASE_BUSY']);
+    await new Promise(resolve => setTimeout(resolve, 40));
+    expect(events()).toHaveLength(2);
+    expect(writer.prepare('select favorited_at from article_states where article_id=?').pluck().get('a')).toBeTruthy();
+    expect(db.pragma('busy_timeout', { simple: true })).toBe(5000);
+  } finally {
+    if (writer.inTransaction) writer.exec('ROLLBACK');
+    writer.close(); await app.close(); db.close();
+    const dir = realpathSync(root);
+    if (dirname(dir) !== realpathSync(tmpdir()) || !/^dibao-actions-[a-zA-Z0-9]{6}$/.test(basename(dir))) throw new Error('Unexpected test path');
+    rmSync(dir, { recursive: true });
+  }
+});
+
 it.each([0.25, 0.5])('saves a lone %s checkpoint after WAL contention and lost acknowledgement', async progress => {
   const root = mkdtempSync(join(tmpdir(), 'dibao-checkpoint-'));
   const file = join(root, 'case.sqlite');

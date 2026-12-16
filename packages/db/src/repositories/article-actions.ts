@@ -55,7 +55,7 @@ export class SqliteArticleActionRepository implements ArticleActionRepository {
     input: PreparedRecordArticleActionInput,
     readLaterRemovalAt?: () => number | undefined
   ) => RecordArticleActionResult | null;
-  private readonly recordProgressTransaction: SqliteArticleActionRepository["recordTransaction"];
+  private readonly recordImmediateTransaction: SqliteArticleActionRepository["recordTransaction"];
   private readonly recordManyTransaction: (
     inputs: PreparedRecordArticleActionInput[]
   ) => Array<RecordArticleActionResult | null>;
@@ -98,17 +98,24 @@ export class SqliteArticleActionRepository implements ArticleActionRepository {
       return { state, eventId: input.eventId };
     });
     this.recordTransaction = record;
-    this.recordProgressTransaction = record.immediate;
+    this.recordImmediateTransaction = record.immediate;
     this.recordManyTransaction = this.db.transaction((inputs: PreparedRecordArticleActionInput[]) =>
       inputs.map((input) => this.recordTransaction(input))
     );
+  }
+
+  // Reserve the writer before reading state. A deferred WAL transaction can
+  // lose its snapshot on upgrade even though busy_timeout is nonzero.
+  usesImmediateWrite(type: ArticleActionType): boolean {
+    return type === "read_progress" || (this.options.online === true &&
+      (type === "open" || type === "favorite" || type === "unfavorite"));
   }
 
   record(
     input: RecordArticleActionInput,
     readLaterRemovalAt?: () => number | undefined
   ): RecordArticleActionResult | null {
-    const write = input.type === "read_progress" ? this.recordProgressTransaction : this.recordTransaction;
+    const write = this.usesImmediateWrite(input.type) ? this.recordImmediateTransaction : this.recordTransaction;
     return write({
       ...input,
       now: input.now ?? Date.now(),
