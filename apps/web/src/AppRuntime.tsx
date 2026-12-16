@@ -70,6 +70,7 @@ import {
   unreadCountAfterStateChange
 } from "./articleListState.js";
 import { OnlineReaderState } from "./onlineReaderState.js";
+import { ProgressFeedback, type ProgressHint } from "./progressFeedback.js";
 import styles from "./design-system/AppShell/AppShell.module.css";
 import { FeedManagementWorkspace } from "./FeedManagementPanel.js";
 import {
@@ -574,6 +575,14 @@ export function App() {
   const articleStateVersions = useRef(new Map<string, number>());
   const onlineReaderState = useRef(new OnlineReaderState());
   const progressResets = useRef(new Map<string, number>());
+  const progressScope = authUsername && offlineProfile?.username === authUsername
+    ? offlineProfile.progressScope : undefined;
+  const receipts = useMemo(() => new ProgressFeedback(progressScope), [authUsername, progressScope]);
+  const [progressHint, setProgressHint] = useState<ProgressHint | null>(null);
+  const progressNotice = !isUsingOfflineData && progressHint && progressHint.articleId === selectedArticleId &&
+    progressHint.articleId === articleDetail?.id && !articleDetail.state.notInterested ? progressHint : null;
+  const receiptsRef = useRef(receipts);
+  useEffect(() => { receiptsRef.current = receipts; }, [receipts]);
   const onlineOpenAttempts = useRef(new Map<string, object>());
   const onlineOpenVisit = useRef<{ articleId: string | null; attempted: boolean; failed: boolean }>({
     articleId: null, attempted: false, failed: false
@@ -592,6 +601,7 @@ export function App() {
   const serverAvailabilityCheckInFlight = useRef(false);
   const manualOfflineMode = useRef(false);
   const authSessionVersion = useRef(0);
+  const readerSession = authSessionVersion.current;
   const authSessionInvalidated = useRef(false);
   const offlineReauthenticationScope = useRef<string | null>(null);
   const dismissedOfflinePromptReason = useRef<OfflineModePromptReason | null>(null);
@@ -914,7 +924,9 @@ export function App() {
     setNextArticleCursor(null);
     setPendingArticleAction(null);
     setNotice(null);
+    setProgressHint(null);
     if (!preserveOfflineSession) {
+      receiptsRef.current.clear();
       authSessionVersion.current += 1;
       onlineReaderState.current.clear();
       progressResets.current.clear();
@@ -2560,6 +2572,7 @@ export function App() {
 
     async function loadDetail(articleId: string) {
       const sessionVersion = authSessionVersion.current;
+      const resetVersion = progressResets.current.get(articleId);
       setIsDetailLoading(true);
       setDetailError(null);
       detailExplanationRequestVersion.current += 1;
@@ -2660,8 +2673,21 @@ export function App() {
           if (!detail) throw new Error(t.offlineReading.articleUnavailable);
         } else {
           detail = await detailRequest!;
-          if (cancelled) return;
+          if (cancelled || sessionVersion !== authSessionVersion.current) return;
           markServerAvailable();
+          // A page can disappear between the optimistic session overlay and the
+          // server acknowledgement. Never resume at that unverified offset.
+          if (resetVersion === progressResets.current.get(articleId) && receipts.notice(articleId)) {
+            receipts.confirmed(articleId, detail.state);
+            setProgressHint(receipts.notice(articleId));
+            const local = articleStateById.current.get(articleId);
+            if (local && (local.readingProgress !== detail.state.readingProgress || local.read !== detail.state.read)) {
+              applyArticleState(articleId, {
+                ...local, readingProgress: detail.state.readingProgress, read: detail.state.read,
+                interactionStatus: detail.state.interactionStatus
+              });
+            }
+          }
           if (offlineScope) {
             void cacheOnlineArticleDetail(offlineScope, detail).catch(() => undefined);
           }
@@ -2697,6 +2723,8 @@ export function App() {
       }
     }
 
+    setProgressHint(null);
+    if (appStage.type !== "reader") return;
     if (!selectedArticleId) {
       detailExplanationRequestVersion.current += 1;
       setArticleDetail(null);
@@ -2716,6 +2744,8 @@ export function App() {
       detailController.abort();
     };
   }, [
+    appStage.type,
+    receipts,
     currentArticleView,
     detailReloadRevision,
     isUsingOfflineData,
@@ -4062,6 +4092,10 @@ export function App() {
         tracked.receipt, articleStateById.current.get(article.id), { kind: "confirmed", state: result.state }
       ) : result.state;
       if (confirmedState) applyArticleState(article.id, confirmedState);
+      if (intent === "notInterested") {
+        receipts.confirmed(article.id, result.state);
+        setProgressHint(current => current?.articleId === article.id ? null : current);
+      }
       if (shouldLoadPersonalizedRelated) {
         confirmPersonalizedRelatedLike(article.id);
       }
@@ -4224,7 +4258,8 @@ export function App() {
     metadata: ReadProgressMetadata,
     options: ReadProgressPostOptions = {}
   ) {
-    const sessionVersion = authSessionVersion.current;
+    const sessionVersion = readerSession;
+    if (sessionVersion !== authSessionVersion.current) return;
     const resetVersion = progressResets.current.get(articleId);
     const request: ArticleActionRequest = {
       type: "read_progress",
@@ -4236,6 +4271,8 @@ export function App() {
       articleStateById.current.get(articleId) ??
       (articleDetail?.id === articleId ? articleDetail.state : null);
     if (previousState?.notInterested) return;
+    const attempt = isUsingOfflineData ? null : receipts.begin(articleId, progress);
+    let lostResponse = false;
     const tracked = previousState && !isUsingOfflineData
       ? onlineReaderState.current.begin(articleId, previousState, { kind: "progress", progress })
       : null;
@@ -4269,16 +4306,26 @@ export function App() {
         if (!(error instanceof TypeError) || !request.clientActionId ||
             sessionVersion !== authSessionVersion.current ||
             resetVersion !== progressResets.current.get(articleId)) throw error;
+        lostResponse = true;
         return post();
       });
-      if (sessionVersion !== authSessionVersion.current) return;
+      if (sessionVersion !== authSessionVersion.current || resetVersion !== progressResets.current.get(articleId)) return;
+      if (attempt) {
+        receipts.confirmed(articleId, result.state);
+        if (selectedArticleIdRef.current === articleId) setProgressHint(receipts.notice(articleId));
+      }
       markServerAvailable();
       const confirmedState = tracked ? onlineReaderState.current.finish(
         tracked.receipt, articleStateById.current.get(articleId), { kind: "confirmed", state: result.state }
       ) : result.state;
       if (confirmedState) applyArticleState(articleId, confirmedState);
     } catch (error) {
-      if (tracked && sessionVersion === authSessionVersion.current) {
+      if (sessionVersion !== authSessionVersion.current || resetVersion !== progressResets.current.get(articleId)) return;
+      if (attempt) {
+        receipts.failed(attempt, !lostResponse && error instanceof ApiRequestError && error.code === "DATABASE_BUSY");
+        if (selectedArticleIdRef.current === articleId) setProgressHint(receipts.notice(articleId));
+      }
+      if (tracked) {
         // Completing a read can have a separate follow-up write. An error does
         // not tell this client that the original progress transaction rolled back.
         const restoredState = onlineReaderState.current.finish(
@@ -4287,7 +4334,7 @@ export function App() {
         if (restoredState) applyArticleState(articleId, restoredState);
       }
       if (!isUsingOfflineData && sessionVersion === authSessionVersion.current) await offerOfflineModeForError(error);
-      if (sessionVersion === authSessionVersion.current && selectedArticleIdRef.current === articleId) {
+      if (!attempt && sessionVersion === authSessionVersion.current && selectedArticleIdRef.current === articleId) {
         setArticleActionError(userMessageForError(error, t.errors.api));
       }
       throw error;
@@ -5193,6 +5240,7 @@ export function App() {
 
             <ArticleDetailPanel
               actionError={articleActionError}
+              progressNotice={progressNotice}
               article={articleDetail}
               articleView={
                 submittedSearchForm.sort === "recommended" ? "recommended" : currentArticleView
@@ -5349,6 +5397,7 @@ export function App() {
 
             <ArticleDetailPanel
               actionError={articleActionError}
+              progressNotice={progressNotice}
               article={articleDetail}
               articleView={currentArticleView}
               detailError={detailError}

@@ -2320,6 +2320,25 @@
   background: var(--reader-background, var(--color-surface));
 }
 
+.progressNotice {
+  position: sticky;
+  top: 40px;
+  height: 0;
+  z-index: 6;
+  pointer-events: none;
+  display: flex;
+  justify-content: center;
+  align-items: flex-end;
+}
+
+.progressNotice .actionError {
+  font: 12px/1.2 var(--font-ui);
+  padding: 2px var(--space-2);
+  background: var(--color-surface);
+  box-shadow: var(--shadow-popover);
+  overflow-wrap: anywhere;
+}
+
 .readerNavOverlay {
   position: sticky;
   top: calc(50dvh - 22px);

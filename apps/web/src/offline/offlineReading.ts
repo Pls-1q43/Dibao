@@ -64,6 +64,7 @@ export type OfflineProfileRecord = {
   lastConnectedAt: number | null;
   updatedAt: number;
   cacheGeneration?: string;
+  progressScope?: string;
 };
 
 export type OfflineSnapshotRecord = {
@@ -326,6 +327,8 @@ export async function rememberOfflineSession(username: string): Promise<OfflineP
       updatedAt: Date.now(),
       cacheGeneration: createClientActionId()
     };
+    // Local and per profile; unlike the image cache generation this survives a refresh.
+    profile.progressScope ??= createClientActionId();
     profile.updatedAt = Date.now();
     transaction.objectStore(PROFILES_STORE).put(profile);
     transaction.objectStore(META_STORE).put({ key: lastScopeKey(origin), value: scopeKey } satisfies MetaRecord);

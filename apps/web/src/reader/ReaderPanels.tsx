@@ -2375,6 +2375,7 @@ function handleReaderMediaError(event: SyntheticEvent<HTMLDivElement>): void {
 
 export function ArticleDetailPanel(props: {
   actionError: string | null;
+  progressNotice?: { progress: number; busy: boolean } | null;
   article: ReaderArticleDetail | null;
   articleView: ArticleView;
   detailError: string | null;
@@ -2607,6 +2608,15 @@ export function ArticleDetailPanel(props: {
             </div>
           </header>
 
+          {props.progressNotice && !props.article.readerListPreview ? (
+            <div className={styles.progressNotice} data-testid="reader-progress-notice">
+              <div className={styles.actionError} role="alert">
+                {formatPercent(props.progressNotice.progress)} · {t.feedManagement.actions.save} · {props.progressNotice.busy
+                  ? `${t.fullContentPreview.statuses.failed}　${t.errors.api.databaseBusy}`
+                  : t.offlineReading.metrics.unknown}
+              </div>
+            </div>
+          ) : null}
           <ArticleHtmlBody
             articleId={props.article.id}
             articleUrl={props.article.url}
