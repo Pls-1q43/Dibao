@@ -17,7 +17,9 @@ export class ReaderWrite {
       if (prior) await prior.catch(() => undefined);
       if (!reserveWriter) return record();
       let last: unknown = Object.assign(new Error('Reader write busy'), { code: 'SQLITE_BUSY' });
-      for (let delay = 4; performance.now() < deadline; delay = Math.min(32, delay * 2)) {
+      // RSS commits leave short gaps between writers. A 32ms backoff can miss
+      // every gap in the original 250ms budget, even when no writer is slow.
+      while (performance.now() < deadline) {
         const timeout = this.db.pragma('busy_timeout', { simple: true }) as number;
         try {
           this.db.pragma('busy_timeout = 0');
@@ -28,7 +30,7 @@ export class ReaderWrite {
         } finally {
           this.db.pragma(`busy_timeout = ${timeout}`);
         }
-        await yieldFor(Math.min(delay, Math.max(0, deadline - performance.now())));
+        await yieldFor(Math.min(4, Math.max(0, deadline - performance.now())));
       }
       throw last;
     };

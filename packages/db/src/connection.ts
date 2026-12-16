@@ -43,3 +43,9 @@ function sqliteJournalMode(): string {
 export function getSqliteVecVersion(db: DibaoDatabase): { version: string } {
   return db.prepare("select vec_version() as version").get() as { version: string };
 }
+
+// A private connection can hold a read snapshot across event-loop turns without
+// pinning HTTP mutations inside the same SQLite transaction.
+export function openReadSnapshot(path: string): DibaoDatabase {
+  return new Database(path, { readonly: true, fileMustExist: true });
+}

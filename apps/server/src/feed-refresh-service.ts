@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { setImmediate as delayImmediate } from "node:timers/promises";
+import { setImmediate as delayImmediate, setTimeout as yieldTimer } from "node:timers/promises";
 import {
   FeedParseError,
   normalizeFeedUrl,
@@ -202,17 +202,19 @@ export class FeedRefreshService {
     // full feed/FTS write. Bound each lock window so the HTTP process can serve
     // session and list reads between batches.
     for (const items of chunkItems(input.parsed.items, FEED_WRITE_BATCH_SIZE)) {
-      const batch = this.options.db.transaction(() => {
+      const prepared = items.map(item => {
+        const feedContentHash = effectiveContentHash({
+          title: item.title,
+          summary: item.summary,
+          contentHtml: item.contentHtml,
+          contentText: item.contentText,
+          source: "feed"
+        });
+        return { item, feedContentHash, articleInput: articleInputForFeedItem(feed, item, fetchedAt, feedContentHash) };
+      });
+      const write = () => {
         const result: typeof records = [];
-        for (const item of items) {
-          const feedContentHash = effectiveContentHash({
-            title: item.title,
-            summary: item.summary,
-            contentHtml: item.contentHtml,
-            contentText: item.contentText,
-            source: "feed"
-          });
-          const articleInput = articleInputForFeedItem(feed, item, fetchedAt, feedContentHash);
+        for (const { item, feedContentHash, articleInput } of prepared) {
           const existingById = this.options.articles.findById(articleInput.id);
           const canonicalUrlHolder =
             articleInput.canonicalUrl &&
@@ -257,7 +259,11 @@ export class FeedRefreshService {
           }
         }
         return result;
-      })();
+      };
+      const { articles } = this.options;
+      const batch = this.options.db.transaction(() =>
+        articles.withFeedBatchIndexing ? articles.withFeedBatchIndexing(write) : write()
+      ).immediate();
       for (const record of batch) {
         const existingIndex = recordIndexByArticleId.get(record.article.id);
         if (existingIndex === undefined) {
@@ -273,7 +279,10 @@ export class FeedRefreshService {
           existingContentHash: records[existingIndex]!.existingContentHash
         };
       }
-      await delayImmediate();
+      // Let another process take the WAL writer between batches. An immediate
+      // alone can reacquire it on the same turn, starving online actions.
+      if (input.parsed.items.length > FEED_WRITE_BATCH_SIZE) await yieldTimer(1);
+      else await delayImmediate();
     }
 
     this.options.feeds.recordFetchSuccess(feed.id, fetchedAt);

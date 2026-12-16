@@ -2,6 +2,7 @@ import { randomBytes, timingSafeEqual } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, statSync } from "node:fs";
 import { basename, dirname, extname, isAbsolute, resolve, sep } from "node:path";
 import { performance } from "node:perf_hooks";
+import { setImmediate as yieldReader } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import Fastify, {
   type FastifyInstance,
@@ -13,6 +14,7 @@ import {
   BASE_RANK_CONTEXT,
   getSqliteVecVersion,
   openDatabase,
+  openReadSnapshot,
   SqliteAppSettingsRepository,
   SqliteArticleActionRepository,
   SqliteArticleRepository,
@@ -1113,12 +1115,9 @@ export function buildServer(options: BuildServerOptions = {}) {
   const recommendationInventorySubscribers = new Map<
     number,
     {
-      input: ArticleListInput;
-      loadedCount: number;
-      recommendationSessionPosition: number;
-      send: (payload: RecommendationInventoryResponse) => void;
+      refresh: (reason: string) => Promise<void>;
       heartbeat: () => void;
-      close: () => void;
+      close: () => Promise<void>;
     }
   >();
 
@@ -1431,6 +1430,14 @@ export function buildServer(options: BuildServerOptions = {}) {
     return sendApiError(reply, 500, "INTERNAL_ERROR", "Internal server error");
   });
 
+  // Cold reader loads can deliver a whole burst of list and recommendation
+  // requests in one poll. Admit one of those per turn so sockets carrying a
+  // detail or action can reach the same auth and upgrade gates between scans.
+  const readerScans = new Set([
+    "/api/articles", "/api/recommendation/status", "/api/recommendation/exposures",
+    "/api/recommendation/inventory", "/api/recommendation/inventory/events"
+  ]);
+  let nextScan = Promise.resolve();
   app.addHook("preHandler", async (request, reply) => {
     const pathname = parseRequestPathname(request.url);
     const apiRequest = isApiPath(pathname) || isApiRoutePath(request.routeOptions.url);
@@ -1456,6 +1463,10 @@ export function buildServer(options: BuildServerOptions = {}) {
       return;
     }
 
+    if (readerScans.has(request.routeOptions.url ?? "")) {
+      nextScan = nextScan.then(() => yieldReader());
+      await nextScan;
+    }
     const token = readSessionCookie(request.headers.cookie);
     if (!authService.authenticate(token)) {
       return sendApiError(reply, 401, "UNAUTHORIZED", "Authentication required");
@@ -1512,38 +1523,47 @@ export function buildServer(options: BuildServerOptions = {}) {
     );
   }
 
-  function getRecommendationInventoryResponse(
+  async function getRecommendationInventoryResponse(
     input: ArticleListInput,
     loadedCount: number,
-    recommendationSessionPosition: number
-  ): RecommendationInventoryResponse {
+    recommendationSessionPosition: number,
+    signal?: AbortSignal
+  ): Promise<RecommendationInventoryResponse> {
     const now = options.now?.() ?? Date.now();
-    const inventory = articles.getRecommendedInventory({
+    const query = {
       ...input,
-      view: "recommended",
+      view: "recommended" as const,
       includeUnreadCount: false,
       rankContext: rankingService.getActiveRankContext()
-    });
-    const rankingJob = {
-      queued: jobs.countByTypeAndStatus(RANKING_RECALCULATE_JOB_TYPE, "queued"),
-      running: jobs.countByTypeAndStatus(RANKING_RECALCULATE_JOB_TYPE, "running")
     };
-    const sessionInventory = input.recommendationSessionId
-      ? articles.getRecommendedSessionInventory({
-          sessionId: input.recommendationSessionId,
-          afterPosition: recommendationSessionPosition,
-          filters: input,
-          now
-        })
-      : null;
-    return mapRecommendationInventory(
-      inventory,
-      loadedCount,
-      rankingJob,
-      now,
-      sessionInventory,
-      recommendationSessionPosition
-    );
+    function response(inventory: RecommendedArticleInventory, source: SqliteArticleRepository, queue: SqliteJobRepository) {
+      const rankingJob = {
+        queued: queue.countByTypeAndStatus(RANKING_RECALCULATE_JOB_TYPE, "queued"),
+        running: queue.countByTypeAndStatus(RANKING_RECALCULATE_JOB_TYPE, "running")
+      };
+      const session = input.recommendationSessionId
+        ? source.getRecommendedSessionInventory({
+            sessionId: input.recommendationSessionId,
+            afterPosition: recommendationSessionPosition,
+            filters: input,
+            now
+          })
+        : null;
+      return mapRecommendationInventory(inventory, loadedCount, rankingJob, now, session, recommendationSessionPosition);
+    }
+    if (!canReadInSlices(db)) {
+      return db.transaction(() => response(articles.getRecommendedInventory(query), articles, jobs))();
+    }
+    const reader = openReadSnapshot(db.name);
+    try {
+      reader.exec("BEGIN");
+      const source = new SqliteArticleRepository(reader);
+      const counter = source.createRecommendedInventoryCounter(query);
+      await scanArticleRows(reader, counter, signal);
+      return response(counter.result(), source, new SqliteJobRepository(reader));
+    } finally {
+      reader.close();
+    }
   }
 
   function resolveRecommendationSession(
@@ -1618,17 +1638,7 @@ export function buildServer(options: BuildServerOptions = {}) {
       return;
     }
     for (const subscriber of recommendationInventorySubscribers.values()) {
-      try {
-        subscriber.send(
-          getRecommendationInventoryResponse(
-            subscriber.input,
-            subscriber.loadedCount,
-            subscriber.recommendationSessionPosition
-          )
-        );
-      } catch (error) {
-        app.log.warn({ error, reason }, "recommendation.inventory.broadcast_failed");
-      }
+      void subscriber.refresh(reason);
     }
   }
 
@@ -1825,7 +1835,7 @@ export function buildServer(options: BuildServerOptions = {}) {
   }
 
   app.addHook("preClose", async () => {
-    for (const subscriber of recommendationInventorySubscribers.values()) subscriber.close();
+    await Promise.all(Array.from(recommendationInventorySubscribers.values(), subscriber => subscriber.close()));
   });
 
   app.addHook("onClose", async () => {
@@ -2311,13 +2321,23 @@ export function buildServer(options: BuildServerOptions = {}) {
         return sendApiError(reply, 400, "VALIDATION_ERROR", parsed.message, parsed.details);
       }
 
-      return {
-        data: getRecommendationInventoryResponse(
-          parsed.input,
-          parsed.loadedCount,
-          parsed.recommendationSessionPosition
-        )
-      };
+      // A late first SSE snapshot cancels the browser's fallback GET. Stop
+      // scanning the private snapshot as soon as its response socket closes.
+      const controller = new AbortController();
+      const stop = () => controller.abort();
+      if (reply.raw.destroyed) return;
+      reply.raw.once("close", stop);
+      try {
+        return {
+          data: await getRecommendationInventoryResponse(
+            parsed.input, parsed.loadedCount, parsed.recommendationSessionPosition, controller.signal
+          )
+        };
+      } catch (error) {
+        if (!controller.signal.aborted || error !== controller.signal.reason) throw error;
+      } finally {
+        reply.raw.off("close", stop);
+      }
     }
   );
 
@@ -2329,15 +2349,36 @@ export function buildServer(options: BuildServerOptions = {}) {
         return sendApiError(reply, 400, "VALIDATION_ERROR", parsed.message, parsed.details);
       }
 
+      if (reply.raw.destroyed) return;
       const subscriberId = recommendationInventorySubscriberId + 1;
       recommendationInventorySubscriberId = subscriberId;
       let closed = false;
+      const controller = new AbortController();
+      let pending = Promise.resolve();
+      // Keep initial and subsequent snapshots ordered, even across many yields.
+      function refresh(reason: string): Promise<void> {
+        pending = pending.then(async () => {
+          if (closed || !parsed.ok) return;
+          send(await getRecommendationInventoryResponse(
+            parsed.input, parsed.loadedCount, parsed.recommendationSessionPosition, controller.signal
+          ));
+        }).catch((error) => {
+          if (closed && error === controller.signal.reason) return;
+          app.log.warn({ error, reason }, "recommendation.inventory.broadcast_failed");
+          if (!closed) {
+            removeSubscriber();
+            reply.raw.end();
+          }
+        });
+        return pending;
+      }
 
       function removeSubscriber(): void {
         if (closed) {
           return;
         }
         closed = true;
+        controller.abort();
         recommendationInventorySubscribers.delete(subscriberId);
         if (
           recommendationInventorySubscribers.size === 0 &&
@@ -2381,24 +2422,16 @@ export function buildServer(options: BuildServerOptions = {}) {
       });
       request.raw.on("close", removeSubscriber);
       recommendationInventorySubscribers.set(subscriberId, {
-        input: parsed.input,
-        loadedCount: parsed.loadedCount,
-        recommendationSessionPosition: parsed.recommendationSessionPosition,
-        send,
+        refresh,
         heartbeat,
         close: () => {
           removeSubscriber();
           reply.raw.end();
+          return pending;
         }
       });
       ensureRecommendationInventoryHeartbeat();
-      send(
-        getRecommendationInventoryResponse(
-          parsed.input,
-          parsed.loadedCount,
-          parsed.recommendationSessionPosition
-        )
-      );
+      void refresh("initial");
     }
   );
 
@@ -2416,8 +2449,12 @@ export function buildServer(options: BuildServerOptions = {}) {
         );
       }
 
+      const snapshot = includeClusterItems === false && canReadInSlices(db)
+        ? await readCoverageSnapshot(db.name)
+        : undefined;
       return {
         data: getRecommendationStatus({
+          snapshot,
           db,
           embeddings,
           profiles,
@@ -4328,6 +4365,7 @@ function getSetupStatus(
 }
 
 function getRecommendationStatus(options: {
+  snapshot?: { indexId: string; coverage: RecommendationCoverage };
   db: DibaoDatabase;
   embeddings: SqliteEmbeddingRepository;
   profiles: SqliteProfileRepository;
@@ -4355,7 +4393,9 @@ function getRecommendationStatus(options: {
   const activeRankContext = options.rankingService.getActiveRankContext();
   const coverage = needsDiagnosticIndex
     ? coverageFor(activeIndex as EmbeddingIndexListRow | null)
-    : lightweightCoverageFor(options.db, activeIndex);
+    : activeIndex && options.snapshot?.indexId === activeIndex.id
+      ? options.snapshot.coverage
+      : lightweightCoverageFor(options.db, activeIndex);
   const behaviorCounts = Object.fromEntries(
     options.profiles.countBehaviorEvents().map((row) => [row.eventType, row.count])
   );
@@ -5669,39 +5709,41 @@ function mapRecommendationIndex(index: EmbeddingIndexRow) {
   };
 }
 
-function lightweightCoverageFor(
-  db: DibaoDatabase,
-  index: EmbeddingIndexRow | null
-): RecommendationCoverage {
-  if (!index) {
-    return coverageFor(null);
-  }
-
-  const row = db
-    .prepare(
-      `
+// Use the same predicates for the single-pass (diagnostic/in-memory) and
+// cooperative paths. Page physical rows, not matches, so sparse filters yield too.
+const firstRow = -9223372036854775808n;
+const lastRow = 9223372036854775807n;
+function coverageCounter(db: DibaoDatabase, indexId: string) {
+  const count = db.prepare(`
         with eligible_article_rows as (
           select
             a.id as articleId,
             coalesce(a.content_hash, a.id || ':' || a.updated_at) as contentHash
           from articles a
           join feeds f on f.id = a.feed_id
-          left join article_contents ac on ac.article_id = a.id
-          where a.deleted_at is null
+          where a.rowid between ? and ? and a.deleted_at is null
             and a.status != 'deleted'
             and f.deleted_at is null
             and f.enabled = 1
             and (
               trim(coalesce(a.title, '')) != ''
               or trim(coalesce(a.summary, '')) != ''
-              or trim(substr(coalesce(ac.content_text, ''), 1, 256)) != ''
+              or exists (select 1 from article_contents ac where ac.article_id = a.id
+                and trim(substr(coalesce(ac.content_text, ''), 1, 256)) != '')
             )
         )
         select
           count(*) as candidateCount,
           sum(case when ae.article_id is null then 1 else 0 end) as missingEmbeddingCount,
           sum(case when ae.article_id is not null and ae.content_hash != ear.contentHash then 1 else 0 end) as staleEmbeddingCount,
-          sum(case when ae.article_id is not null and ae.content_hash = ear.contentHash then 1 else 0 end) as coveredArticleCount,
+          sum(case when ae.article_id is not null and ae.content_hash = ear.contentHash then 1 else 0 end) as coveredArticleCount
+        from eligible_article_rows ear
+        left join article_embeddings ae
+          on ae.article_id = ear.articleId
+         and ae.embedding_index_id = ?
+  `);
+  const row = db.prepare(`
+        select
           (
             select count(*)
             from article_embeddings ae_count
@@ -5747,40 +5789,91 @@ function lightweightCoverageFor(
             order by coalesce(j.finished_at, j.updated_at) desc, j.id desc
             limit 1
           ) as lastError
-        from eligible_article_rows ear
-        left join article_embeddings ae
-          on ae.article_id = ear.articleId
-         and ae.embedding_index_id = ?
-      `
-    )
-    .get(index.id, index.id, index.id, index.id, index.id, index.id) as
-    | {
-        candidateCount: number;
-        missingEmbeddingCount: number | null;
-        staleEmbeddingCount: number | null;
-        coveredArticleCount: number | null;
-        embeddingCount: number;
-        pendingJobs: number;
-        failedJobs: number;
-        lastFailedAt: number | null;
-        lastError: string | null;
-      }
-    | undefined;
+  `).get(indexId, indexId, indexId, indexId, indexId) as {
+    embeddingCount: number; pendingJobs: number; failedJobs: number;
+    lastFailedAt: number | null; lastError: string | null;
+  };
+  const totals = { candidateCount: 0, missingEmbeddingCount: 0, staleEmbeddingCount: 0, coveredArticleCount: 0 };
+  return {
+    add(from: bigint, to: bigint) {
+      const part = count.get(from, to, indexId) as typeof totals;
+      totals.candidateCount += part.candidateCount;
+      totals.missingEmbeddingCount += part.missingEmbeddingCount ?? 0;
+      totals.staleEmbeddingCount += part.staleEmbeddingCount ?? 0;
+      totals.coveredArticleCount += part.coveredArticleCount ?? 0;
+    },
+    result: () => finishCoverage({ ...row, ...totals })
+  };
+}
 
-  const candidateCount = row?.candidateCount ?? 0;
-  const coveredArticleCount = row?.coveredArticleCount ?? 0;
+function canReadInSlices(db: DibaoDatabase): boolean {
+  return !db.memory && !db.inTransaction && db.pragma("journal_mode", { simple: true }) === "wal";
+}
+
+async function scanArticleRows(
+  reader: DibaoDatabase,
+  counter: { add(from: bigint, to: bigint): void },
+  signal?: AbortSignal
+): Promise<void> {
+  const boundary = reader.prepare("select rowid from articles where rowid >= ? order by rowid limit 1 offset 511")
+    .safeIntegers().pluck();
+  let from = firstRow;
+  for (;;) {
+    signal?.throwIfAborted();
+    const to = (boundary.get(from) as bigint | undefined) ?? lastRow;
+    counter.add(from, to);
+    if (to === lastRow) break;
+    from = to + 1n;
+    await yieldReader();
+  }
+}
+
+async function readCoverageSnapshot(path: string) {
+  const reader = openReadSnapshot(path);
+  try {
+    reader.exec("BEGIN");
+    const repository = new SqliteEmbeddingRepository(reader);
+    const provider = repository.findActiveProvider();
+    const index = provider && repository.findActiveIndexForProvider(provider.id);
+    if (!index) return undefined;
+    const counter = coverageCounter(reader, index.id);
+    await scanArticleRows(reader, counter);
+    return { indexId: index.id, coverage: counter.result() };
+  } finally {
+    reader.close(); // also ends the private read transaction on failure
+  }
+}
+
+function lightweightCoverageFor(
+  db: DibaoDatabase,
+  index: EmbeddingIndexRow | null
+): RecommendationCoverage {
+  if (!index) {
+    return coverageFor(null);
+  }
+
+  return db.transaction(() => {
+    const counter = coverageCounter(db, index.id);
+    counter.add(firstRow, lastRow);
+    return counter.result();
+  })();
+}
+
+function finishCoverage(row: Omit<RecommendationCoverage, "eligibleArticleCount" | "coverageRatio">): RecommendationCoverage {
+  const candidateCount = row.candidateCount ?? 0;
+  const coveredArticleCount = row.coveredArticleCount ?? 0;
   return {
     candidateCount,
     eligibleArticleCount: candidateCount,
-    missingEmbeddingCount: row?.missingEmbeddingCount ?? 0,
-    staleEmbeddingCount: row?.staleEmbeddingCount ?? 0,
+    missingEmbeddingCount: row.missingEmbeddingCount ?? 0,
+    staleEmbeddingCount: row.staleEmbeddingCount ?? 0,
     coveredArticleCount,
-    embeddingCount: row?.embeddingCount ?? 0,
+    embeddingCount: row.embeddingCount ?? 0,
     coverageRatio: coverageRatioForCounts(coveredArticleCount, candidateCount),
-    pendingJobs: row?.pendingJobs ?? 0,
-    failedJobs: row?.failedJobs ?? 0,
-    lastFailedAt: row?.lastFailedAt ?? null,
-    lastError: row?.lastError ?? null
+    pendingJobs: row.pendingJobs ?? 0,
+    failedJobs: row.failedJobs ?? 0,
+    lastFailedAt: row.lastFailedAt ?? null,
+    lastError: row.lastError ?? null
   };
 }
 

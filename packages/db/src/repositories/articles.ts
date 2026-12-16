@@ -156,6 +156,7 @@ export interface ArticleRepository {
   getRecommendedInventory(input: ArticleListInput & { rankContext: string }): RecommendedArticleInventory;
   markArticleIdsRead(articleIds: string[], now: number): number;
   search(input: ArticleSearchInput): ArticleSearchResult;
+  withFeedBatchIndexing?<T>(write: () => T): T;
   upsert(input: UpsertArticleInput): ArticleRow;
   upsertContent(input: UpsertArticleContentInput): UpsertArticleContentResult;
 }
@@ -960,6 +961,14 @@ export class SqliteArticleRepository implements ArticleRepository {
   getRecommendedInventory(
     input: ArticleListInput & { rankContext: string }
   ): RecommendedArticleInventory {
+    const counter = this.createRecommendedInventoryCounter(input);
+    counter.add(-9223372036854775808n, 9223372036854775807n);
+    return counter.result();
+  }
+
+  // Resolve the window and prepare the aggregate once. Across multiple ranges
+  // the caller must keep a single read transaction on a private connection.
+  createRecommendedInventoryCounter(input: ArticleListInput & { rankContext: string }) {
     const rankContext = input.rankContext;
     const latestRerankWindowId =
       rankContext === BASE_RANK_CONTEXT ? null : this.latestRerankWindowId(rankContext);
@@ -998,13 +1007,12 @@ export class SqliteArticleRepository implements ArticleRepository {
       conditions.push(unreadArticleCondition());
     }
 
-    const row = this.db
-      .prepare(
+    const count = this.db.prepare(
         `
           with eligible as (
             select a.id
             ${baseArticleFilterFrom()}
-            where ${conditions.join(" and ")}
+            where a.rowid between ? and ? and ${conditions.join(" and ")}
           )
           select
             count(*) as eligibleCount,
@@ -1059,37 +1067,30 @@ export class SqliteArticleRepository implements ArticleRepository {
             on base.article_id = e.id
             and base.rank_context = ?
         `
-      )
-      .get(
-        ...filterParams,
-        latestRerankWindowId,
-        latestRerankWindowId,
-        latestRerankWindowId,
-        latestRerankWindowId,
-        rankContext,
-        BASE_RANK_CONTEXT
-      ) as
-      | {
-          eligibleCount: number;
-          sortedCount: number;
-          latestActiveCount: number;
-          staleActiveCount: number;
-          baseFallbackCount: number;
-          unrankedFallbackCount: number;
-          lastRankedAt: number | null;
-        }
-      | undefined;
-
+      );
+    const params = [
+      ...filterParams, latestRerankWindowId, latestRerankWindowId,
+      latestRerankWindowId, latestRerankWindowId, rankContext, BASE_RANK_CONTEXT
+    ];
+    const totals: RecommendedArticleInventory = {
+      rankContext, latestRerankWindowId, eligibleCount: 0, sortedCount: 0,
+      latestActiveCount: 0, staleActiveCount: 0, baseFallbackCount: 0,
+      unrankedFallbackCount: 0, lastRankedAt: null
+    };
     return {
-      rankContext,
-      latestRerankWindowId,
-      eligibleCount: row?.eligibleCount ?? 0,
-      latestActiveCount: row?.latestActiveCount ?? 0,
-      staleActiveCount: row?.staleActiveCount ?? 0,
-      sortedCount: row?.sortedCount ?? 0,
-      baseFallbackCount: row?.baseFallbackCount ?? 0,
-      unrankedFallbackCount: row?.unrankedFallbackCount ?? 0,
-      lastRankedAt: row?.lastRankedAt ?? null
+      add(from: bigint, to: bigint) {
+        const row = count.get(from, to, ...params) as Omit<RecommendedArticleInventory, "rankContext" | "latestRerankWindowId">;
+        totals.eligibleCount += row.eligibleCount;
+        totals.sortedCount += row.sortedCount;
+        totals.latestActiveCount += row.latestActiveCount;
+        totals.staleActiveCount += row.staleActiveCount;
+        totals.baseFallbackCount += row.baseFallbackCount;
+        totals.unrankedFallbackCount += row.unrankedFallbackCount;
+        if (row.lastRankedAt !== null && (totals.lastRankedAt === null || row.lastRankedAt > totals.lastRankedAt)) {
+          totals.lastRankedAt = row.lastRankedAt;
+        }
+      },
+      result: () => ({ ...totals })
     };
   }
 
@@ -1848,7 +1849,41 @@ export class SqliteArticleRepository implements ArticleRepository {
     return result;
   }
 
+  private feedIndexIds: Set<string> | null = null;
+
+  // Called synchronously inside the refresh transaction. article_id is UNINDEXED
+  // in FTS5: deleting twice per item scans the entire index twice per article.
+  // Flush only final rows, in last-update order, before the batch can commit.
+  withFeedBatchIndexing<T>(write: () => T): T {
+    if (!this.db.inTransaction || this.feedIndexIds) throw new Error("Expected a feed transaction");
+    const ids = this.feedIndexIds = new Set<string>();
+    try {
+      const result = write();
+      if (ids.size) {
+        const keys = JSON.stringify([...ids]);
+        this.db.prepare("delete from article_fts where article_id in (select value from json_each(?))").run(keys);
+        this.db.prepare(`
+          insert into article_fts (article_id, title, summary, content_text)
+          select a.id, a.title, coalesce(a.summary, ''), coalesce(ac.content_text, '')
+          from json_each(?) batch
+          cross join articles a on a.id = batch.value
+          left join article_contents ac on ac.article_id = a.id
+          where a.deleted_at is null and a.status != 'deleted'
+          order by batch.key
+        `).run(keys);
+      }
+      return result;
+    } finally {
+      this.feedIndexIds = null;
+    }
+  }
+
   private syncFts(articleId: string): void {
+    if (this.feedIndexIds) {
+      this.feedIndexIds.delete(articleId);
+      this.feedIndexIds.add(articleId);
+      return;
+    }
     const row = this.db
       .prepare(
         `

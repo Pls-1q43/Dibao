@@ -301,6 +301,40 @@ describe("FeedRefreshService article identity by canonical URL", () => {
     }
   });
 
+  it("indexes only final feed content and rolls back both tables if the index flush fails", async () => {
+    const db = fixtureDb();
+    try {
+      const feeds = new SqliteFeedRepository(db);
+      const articles = new SqliteArticleRepository(db);
+      const items = Array.from({ length: 12 }, (_, i) => ({
+        title: `Original ${i}`, link: `https://example.com/${i}`, guid: `before-${i}`
+      }));
+      let xml = rssWithItems([...items, { ...items[11]!, title: "Replacement", guid: "changed" }]);
+      const service = new FeedRefreshService({ db, feeds, articles, fetcher: () => feedFetcher(xml)(),
+        resolveHostname: publicTestResolver });
+      const first = await service.addFeed({ feedUrl: "https://example.com/feed.xml" });
+      const id = first.articleIds[11]!;
+      const indexed = () => db.prepare("select title, content_text from article_fts where article_id = ?").all(id);
+      const final = [{ title: "Replacement", content_text: "Replacement summary" }];
+      expect(indexed()).toEqual(final);
+      await service.refreshFeed(first.feed.id);
+      expect(indexed()).toEqual(final);
+      expect(db.prepare("select count(*) from article_fts").pluck().get()).toBe(12);
+      xml = rssWithItems([{ ...items[11]!, title: "Uncommitted" }]);
+      db.exec("create temp table article_fts (article_id text, title text check(0), summary text, content_text text)");
+      try {
+        await expect(service.refreshFeed(first.feed.id)).rejects.toThrow(/CHECK constraint/i);
+      } finally {
+        db.exec("drop table temp.article_fts");
+      }
+      expect(indexed()).toEqual(final);
+      expect(articles.findById(id)?.title).toBe("Replacement");
+      expect(articles.findDetailById(id)?.contentText).toContain("Replacement summary");
+    } finally {
+      db.close();
+    }
+  });
+
   it("does not merge equal article URLs from different feeds", async () => {
     const db = fixtureDb();
     try {
