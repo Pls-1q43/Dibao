@@ -75,6 +75,7 @@ import {
   serializeSessionCookie
 } from "./auth-cookie.js";
 import { AuthService, AuthServiceError } from "./auth-service.js";
+import { ReaderWrite } from "./reader-write.js";
 import { isSqliteBusyError } from "./sqlite-errors.js";
 import { ArticleRetentionService } from "./article-retention-service.js";
 import {
@@ -591,7 +592,8 @@ export function buildServer(options: BuildServerOptions = {}) {
   const articles = new SqliteArticleRepository(db);
   const readerCommandEvents = new SqliteReaderCommandEventRepository(db);
   const embeddings = new SqliteEmbeddingRepository(db);
-  const articleActions = new SqliteArticleActionRepository(db);
+  const articleActions = new SqliteArticleActionRepository(db, { online: true });
+  const readerWrite = new ReaderWrite(db);
   const rankings = new SqliteRankingRepository(db);
   const profiles = new SqliteProfileRepository(db);
   const vectorStore = new SqliteVecVectorStore(db);
@@ -1007,7 +1009,13 @@ export function buildServer(options: BuildServerOptions = {}) {
   });
   const articleActionService = new ArticleActionService({
     actions: articleActions,
-    behaviorProjectionJobs: behaviorProjectionJobService,
+    behaviorProjectionJobs: {
+      enqueueProjection: () => {
+        const job = behaviorProjectionJobService.enqueueProjection();
+        if (!backgroundJobs) drainBackgroundJobs();
+        return job;
+      }
+    },
     recommendationMemory: recommendationMemoryService,
     maintenance: {
       enqueueStrongActionMaintenance: (now) => {
@@ -1189,6 +1197,8 @@ export function buildServer(options: BuildServerOptions = {}) {
     retryDelayMs: options.jobRetryDelayMs,
     maxJobsPerDrain: options.jobRunnerMaxJobsPerDrain,
     reservedJobType: RANKING_RECALCULATE_JOB_TYPE,
+    reserveEmbeddingSlot: options.dedicatedBackgroundWorker,
+    nextReaderJobAt: options.dedicatedBackgroundWorker ? () => jobs.nextReaderJobAt() : undefined,
     onEvent: (event) => {
       app.log.info(jobRunnerEventLog(event), "job.runner");
       if (
@@ -1218,7 +1228,8 @@ export function buildServer(options: BuildServerOptions = {}) {
       // foreground deferral. The HTTP event loop must never run an overdue heavy
       // job just because users kept reading; standalone keeps the quiet gate.
       const deadline = options.dedicatedBackgroundWorker &&
-        (job.type === RANKING_RECALCULATE_JOB_TYPE || job.type === "feed_refresh")
+        (job.type === RANKING_RECALCULATE_JOB_TYPE || job.type === "feed_refresh" ||
+          job.type === BEHAVIOR_EVENT_PROJECT_JOB_TYPE || job.type === "embedding_generate")
         ? job.createdAt + MAX_READER_PIPELINE_FOREGROUND_DEFER_MS
         : Number.POSITIVE_INFINITY;
       if (now >= deadline) {
@@ -3638,10 +3649,9 @@ export function buildServer(options: BuildServerOptions = {}) {
 
       try {
         const startedAt = performance.now();
-        const result = articleActionService.record({
-          articleId: request.params.id,
-          ...parsed.input
-        });
+        const result = await readerWrite.run(request.params.id, parsed.input.type === "read_progress", () =>
+          articleActionService.record({ articleId: request.params.id, ...parsed.input })
+        );
         invalidateArticleExplanationCache(request.params.id);
         app.log.info(
           {

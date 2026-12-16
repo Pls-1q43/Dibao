@@ -206,6 +206,29 @@ describe("job runner foundation", () => {
     }
   });
 
+  it("interleaves due vectors with a feed wave without displacing a reserved ranking", async () => {
+    const db = createEmptyDatabase();
+    try {
+      const jobs = new SqliteJobRepository(db);
+      const calls: string[] = [];
+      const runner = new JobRunner({ jobs, now: () => 1200,
+        reservedJobType: "ranking_recalculate", reserveEmbeddingSlot: true,
+        handlers: {
+          feed_refresh: () => { calls.push("feed"); },
+          embedding_generate: () => { calls.push("vector"); },
+          ranking_recalculate: () => { calls.push("rank"); }
+        }
+      });
+      for (let i = 0; i < 9; i++) enqueueFeedJob(jobs, `feed_${i}`, 1000);
+      jobs.enqueue({ id: "later", type: "embedding_generate", now: 1400 });
+      jobs.enqueue({ id: "vector", type: "embedding_generate", now: 1100 });
+      jobs.enqueue({ id: "rank", type: "ranking_recalculate", now: 1100, priority: -20 });
+      expect(await runner.drainDue()).toBe(11);
+      expect(calls).toEqual([...Array(4).fill("feed"), "rank", "vector", ...Array(5).fill("feed")]);
+      expect(jobs.nextReaderJobAt()).toBe(1400);
+    } finally { db.close(); }
+  });
+
   it("limits each drain pass when maxJobsPerDrain is configured", async () => {
     const db = createEmptyDatabase();
     const jobs = new SqliteJobRepository(db);

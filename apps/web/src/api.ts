@@ -1869,11 +1869,11 @@ export function createDibaoApi(fetcher: ApiFetch = fetch) {
     },
 
     async getRecommendationInventory(
-      input: RecommendationInventoryInput = {}
+      input: RecommendationInventoryInput = {}, signal?: AbortSignal
     ): Promise<RecommendationInventory> {
       return (
         await request<RecommendationInventory>(
-          `/api/recommendation/inventory${recommendationInventoryQuery(input)}`
+          `/api/recommendation/inventory${recommendationInventoryQuery(input)}`, { signal }
         )
       ).data;
     },
@@ -2340,6 +2340,7 @@ export function createDibaoApi(fetcher: ApiFetch = fetch) {
     async getArticle(articleId: string, input: { signal?: AbortSignal } = {}): Promise<ArticleDetail> {
       return (
         await request<ArticleDetail>(`/api/articles/${encodeURIComponent(articleId)}`, {
+          priority: "high",
           signal: input.signal
         })
       ).data;
@@ -2469,6 +2470,7 @@ export function createDibaoApi(fetcher: ApiFetch = fetch) {
           `/api/articles/${encodeURIComponent(articleId)}/actions`,
           {
             method: "POST",
+            keepalive: input.type === "read_progress",
             body: JSON.stringify(input),
             signal: options.signal
           }

@@ -14,7 +14,7 @@ export type RankingRecalculateEnqueueOptions = {
 };
 
 export type RankingRecalculateJobServiceOptions = {
-  jobs: Pick<JobRepository, "cancel" | "enqueue" | "listOpenByType">;
+  jobs: Pick<JobRepository, "cancel" | "enqueue" | "listOpenByType" | "advanceQueued">;
   ranking: ArticleRankingRecalculator;
   now?: () => number;
   jobIdFactory?: () => string;
@@ -30,21 +30,24 @@ export class RankingRecalculateJobService {
   }
 
   enqueueAll(options: RankingRecalculateEnqueueOptions = {}): JobRow {
+    const now = this.now();
+    const runAfter = now + Math.max(0, options.delayMs ?? 0);
     const existing = this.options.jobs
       .listOpenByType(RANKING_RECALCULATE_JOB_TYPE)
-      .find((job) => parseRankingRecalculatePayload(job.payloadJson) !== null);
+      .find((job) => job.status === "queued" && parseRankingRecalculatePayload(job.payloadJson) !== null);
     if (existing) {
-      return existing;
+      if (existing.runAfter <= runAfter || existing.attempts || existing.error) return existing;
+      const advanced = this.options.jobs.advanceQueued(existing.id, runAfter, now);
+      if (advanced?.status === "queued") return advanced;
     }
 
-    const now = this.now();
     return this.options.jobs.enqueue({
       id: this.jobIdFactory(),
       type: RANKING_RECALCULATE_JOB_TYPE,
       payloadJson: null,
       maxAttempts: 2,
       priority: RANKING_RECALCULATE_JOB_PRIORITY,
-      runAfter: now + Math.max(0, options.delayMs ?? 0),
+      runAfter,
       now
     });
   }

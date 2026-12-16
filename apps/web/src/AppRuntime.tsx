@@ -315,9 +315,9 @@ const idleDiscoveryState: ReaderDiscoveryPanelState = {
 
 async function withRequestTimeout<T>(
   timeoutMs: number,
-  run: (signal: AbortSignal) => Promise<T>
+  run: (signal: AbortSignal) => Promise<T>,
+  controller = new AbortController()
 ): Promise<T> {
-  const controller = new AbortController();
   const timeoutId = window.setTimeout(() => controller.abort(), timeoutMs);
   try {
     return await run(controller.signal);
@@ -573,6 +573,7 @@ export function App() {
   const articleStateById = useRef(new Map<string, ArticleState>(initialArticleStateOverlay.states));
   const articleStateVersions = useRef(new Map<string, number>());
   const onlineReaderState = useRef(new OnlineReaderState());
+  const progressResets = useRef(new Map<string, number>());
   const onlineOpenAttempts = useRef(new Map<string, object>());
   const onlineOpenVisit = useRef<{ articleId: string | null; attempted: boolean; failed: boolean }>({
     articleId: null, attempted: false, failed: false
@@ -916,6 +917,7 @@ export function App() {
     if (!preserveOfflineSession) {
       authSessionVersion.current += 1;
       onlineReaderState.current.clear();
+      progressResets.current.clear();
       articleStateVersions.current.clear();
       offlineReauthenticationScope.current = null;
       setOfflineScope(null);
@@ -2352,6 +2354,7 @@ export function App() {
       return;
     }
 
+    if (isArticlesLoading && !recommendationSession && !articles.length) return;
     const input = {
       feedId: selectedFeed?.id ?? null,
       folderId: selectedFolder?.id ?? null,
@@ -2365,66 +2368,72 @@ export function App() {
     setIsRecommendationInventoryLoading(true);
     setRecommendationInventoryError(null);
 
-    void dibaoApi
-      .getRecommendationInventory(input)
-      .then((inventory) => {
-        if (disposed) {
-          return;
-        }
+    // The stream sends the same initial snapshot as GET. Keep one fallback
+    // for missing, stalled or broken streams; never let it replace a newer event.
+    let source: EventSource | undefined;
+    let fallback: AbortController | undefined;
+    let timer: number | undefined;
+    const requestSnapshot = () => {
+      window.clearTimeout(timer);
+      if (disposed || fallback) return;
+      const controller = new AbortController();
+      fallback = controller;
+      void dibaoApi.getRecommendationInventory(input, controller.signal).then(inventory => {
+        if (disposed || controller.signal.aborted) return;
         setRecommendationInventory(inventory);
         setRecommendationInventoryError(null);
-      })
-      .catch((error) => {
-        if (disposed) {
-          return;
-        }
-        setRecommendationInventory(null);
+      }, error => {
+        if (disposed || controller.signal.aborted) return;
         setRecommendationInventoryError(userMessageForError(error, t.errors.api));
-      })
-      .finally(() => {
-        if (!disposed) {
-          setIsRecommendationInventoryLoading(false);
-        }
+      }).finally(() => {
+        if (fallback === controller) fallback = undefined;
+        if (!disposed && !controller.signal.aborted) setIsRecommendationInventoryLoading(false);
       });
-
-    if (typeof EventSource === "undefined") {
-      return () => {
-        disposed = true;
-      };
-    }
-
-    const source = new EventSource(dibaoApi.recommendationInventoryEventsUrl(input));
+    };
+    const disconnected = () => {
+      if (disposed) return;
+      setRecommendationInventoryError(t.recommendationInventory.connectionError);
+      requestSnapshot();
+    };
     const handleInventory = (event: MessageEvent<string>) => {
-      if (disposed) {
-        return;
-      }
+      if (disposed) return;
       try {
         const inventory = JSON.parse(event.data) as RecommendationInventory;
+        window.clearTimeout(timer);
+        fallback?.abort();
+        fallback = undefined;
         setRecommendationInventory(inventory);
         setRecommendationInventoryError(null);
         setIsRecommendationInventoryLoading(false);
       } catch {
-        setRecommendationInventoryError(t.recommendationInventory.connectionError);
+        disconnected();
       }
     };
-    source.addEventListener("inventory", handleInventory as EventListener);
-    source.onerror = () => {
-      if (!disposed) {
-        setIsRecommendationInventoryLoading(false);
-        setRecommendationInventoryError(t.recommendationInventory.connectionError);
+    if (typeof EventSource === "undefined") {
+      requestSnapshot();
+    } else {
+      try {
+        source = new EventSource(dibaoApi.recommendationInventoryEventsUrl(input));
+        source.addEventListener("inventory", handleInventory as EventListener);
+        source.onerror = disconnected;
+        timer = window.setTimeout(requestSnapshot, 750);
+      } catch {
+        requestSnapshot();
       }
-    };
-
+    }
     return () => {
       disposed = true;
-      source.removeEventListener("inventory", handleInventory as EventListener);
-      source.close();
+      window.clearTimeout(timer);
+      fallback?.abort();
+      source?.removeEventListener("inventory", handleInventory as EventListener);
+      source?.close();
     };
   }, [
     appPage.type,
     appStage.type,
     articles.length,
     currentArticleView,
+    isArticlesLoading && !recommendationSession && !articles.length,
     isUsingOfflineData,
     recommendationSession?.consumedThrough,
     recommendationSession?.id,
@@ -2543,6 +2552,7 @@ export function App() {
       onlineOpenVisit.current = { articleId: selectedArticleId, attempted: false, failed: false };
     }
     const visit = onlineOpenVisit.current;
+    const detailController = new AbortController();
     if (isUsingOfflineData && onlineOpenAttempts.current.size > 0) {
       onlineOpenAttempts.current.clear();
       onlineReaderState.current.discardOpens();
@@ -2567,6 +2577,9 @@ export function App() {
         articleStateById.current.get(articleId) ??
         listArticle?.state ??
         null;
+      const detailRequest = isUsingOfflineData && offlineScope ? null :
+        withRequestTimeout(ARTICLE_DETAIL_REQUEST_TIMEOUT_MS, signal =>
+          dibaoApi.getArticle(articleId, { signal }), detailController);
       if (!isUsingOfflineData) {
         if (openedArticleIds.current.has(articleId)) {
           visit.attempted = true;
@@ -2646,9 +2659,8 @@ export function App() {
           detail = await getOfflineArticleDetail(offlineScope, articleId);
           if (!detail) throw new Error(t.offlineReading.articleUnavailable);
         } else {
-          detail = await withRequestTimeout(ARTICLE_DETAIL_REQUEST_TIMEOUT_MS, (signal) =>
-            dibaoApi.getArticle(articleId, { signal })
-          );
+          detail = await detailRequest!;
+          if (cancelled) return;
           markServerAvailable();
           if (offlineScope) {
             void cacheOnlineArticleDetail(offlineScope, detail).catch(() => undefined);
@@ -2669,6 +2681,7 @@ export function App() {
           setIsDetailLoading(false);
         }
       } catch (error) {
+        if (cancelled) return;
         if (!isUsingOfflineData) await offerOfflineModeForError(error);
         if (!cancelled) {
           setDetailError(
@@ -2700,6 +2713,7 @@ export function App() {
 
     return () => {
       cancelled = true;
+      detailController.abort();
     };
   }, [
     currentArticleView,
@@ -4002,6 +4016,9 @@ export function App() {
 
   async function handleArticleAction(article: ArticleActionTarget, intent: ArticleActionIntent) {
     const sessionVersion = authSessionVersion.current;
+    if (intent === "notInterested") {
+      progressResets.current.set(article.id, (progressResets.current.get(article.id) ?? 0) + 1);
+    }
     setPendingArticleAction({ articleId: article.id, intent });
     setArticleActionError(null);
     const previousState =
@@ -4208,15 +4225,18 @@ export function App() {
     options: ReadProgressPostOptions = {}
   ) {
     const sessionVersion = authSessionVersion.current;
+    const resetVersion = progressResets.current.get(articleId);
     const request: ArticleActionRequest = {
       type: "read_progress",
       progress,
-      metadata
+      metadata,
+      clientActionId: options.clientActionId
     };
     const previousState =
       articleStateById.current.get(articleId) ??
       (articleDetail?.id === articleId ? articleDetail.state : null);
-    const tracked = previousState && !isUsingOfflineData && !options.keepalive
+    if (previousState?.notInterested) return;
+    const tracked = previousState && !isUsingOfflineData
       ? onlineReaderState.current.begin(articleId, previousState, { kind: "progress", progress })
       : null;
     if (previousState) {
@@ -4232,20 +4252,6 @@ export function App() {
       void refreshArticleExplanation(articleId);
     }
 
-    if (options.keepalive) {
-      if (isUsingOfflineData && offlineScope && previousState) {
-        void queueOfflineArticleAction({
-          scopeKey: offlineScope,
-          articleId,
-          request,
-          state: optimisticReadProgressState(previousState, progress)
-        });
-        return;
-      }
-      dibaoApi.postArticleActionKeepalive(articleId, request);
-      return;
-    }
-
     try {
       if (isUsingOfflineData && offlineScope && previousState) {
         await queueOfflineArticleAction({
@@ -4256,7 +4262,15 @@ export function App() {
         });
         return;
       }
-      const result = await dibaoApi.postArticleAction(articleId, request);
+      const post = () => dibaoApi.postArticleAction(articleId, request);
+      const result = await post().catch(error => {
+        // Only an ambiguous transport failure is retried. A server rejection
+        // (including exhausted lock budget) is never treated as a lost reply.
+        if (!(error instanceof TypeError) || !request.clientActionId ||
+            sessionVersion !== authSessionVersion.current ||
+            resetVersion !== progressResets.current.get(articleId)) throw error;
+        return post();
+      });
       if (sessionVersion !== authSessionVersion.current) return;
       markServerAvailable();
       const confirmedState = tracked ? onlineReaderState.current.finish(
@@ -4273,8 +4287,10 @@ export function App() {
         if (restoredState) applyArticleState(articleId, restoredState);
       }
       if (!isUsingOfflineData && sessionVersion === authSessionVersion.current) await offerOfflineModeForError(error);
-      if (options.requireSuccess) throw error;
-      // Automatic reading telemetry should never interrupt the reader surface.
+      if (sessionVersion === authSessionVersion.current && selectedArticleIdRef.current === articleId) {
+        setArticleActionError(userMessageForError(error, t.errors.api));
+      }
+      throw error;
     }
   }
 

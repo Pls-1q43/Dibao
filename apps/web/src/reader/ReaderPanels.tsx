@@ -2279,13 +2279,14 @@ type ReaderProgressPosition = {
 };
 
 const ArticleHtmlBody = memo(function ArticleHtmlBody({
-  articleId, html, articleUrl, fallback, isListPreview, progressPosition
+  articleId, html, articleUrl, fallback, isListPreview, progressPosition, resumeAt
 }: {
   articleId: string;
   html: string | null;
   articleUrl: ArticleDetail["url"];
   fallback: string;
   isListPreview: boolean;
+  resumeAt: number;
   progressPosition: RefObject<ReaderProgressPosition | null>;
 }) {
   const baseUrl = articleUrl ?? (typeof window === "undefined" ? undefined : window.location.origin);
@@ -2322,6 +2323,22 @@ const ArticleHtmlBody = memo(function ArticleHtmlBody({
   // The ref is attached at commit, after the matching DOM is installed. A
   // different article, revision or base gets a new position, not the previous
   // body's scroll accounting. Detaching it also covers the pending fallback.
+  const restored = useRef<string | null>(null);
+  const initialMount = useRef(true);
+  useLayoutEffect(() => {
+    const body = progressPosition.current;
+    if (initialMount.current && body?.articleId === articleId) {
+      body.viewport.scrollTop = body.top = 0;
+    }
+    initialMount.current = false;
+    if (!ready || body?.articleId !== articleId || restored.current === articleId) return;
+    restored.current = articleId;
+    const viewport = body.viewport;
+    if (viewport.scrollTop === 0 && resumeAt > 0 && resumeAt < 0.9) {
+      viewport.scrollTop = Math.max(0, Math.round(resumeAt * viewport.scrollHeight) - viewport.clientHeight);
+      body.top = viewport.scrollTop;
+    }
+  }, [ready, articleId, progressPosition, resumeAt]);
   const rememberBody = useCallback((node: HTMLDivElement | null) => {
     const viewport = node?.closest<HTMLElement>('[data-testid="reader-scroll-container"]');
     progressPosition.current = ready && viewport
@@ -2593,6 +2610,8 @@ export function ArticleDetailPanel(props: {
           <ArticleHtmlBody
             articleId={props.article.id}
             articleUrl={props.article.url}
+            key={props.article.id}
+            resumeAt={props.article.state.read ? 0 : props.article.state.readingProgress}
             isListPreview={props.article.readerListPreview === true}
             progressPosition={progressPosition}
             fallback={props.article.contentText ?? props.article.summary ?? t.reader.noContent}
@@ -3455,6 +3474,8 @@ type ReadProgressSession = {
   startedAt: number;
   throttleTimer: number | null;
   pendingWrites: Set<Promise<void>>;
+  lastFailure?: { progress: ReadProgressThreshold; error: unknown };
+  checkpoints: Map<number, { id: string; metadata: ReadProgressMetadata }>;
 };
 
 function useReaderReadProgress(props: {
@@ -3493,11 +3514,12 @@ function useReaderReadProgress(props: {
       sentThresholds: sentThresholdsForProgress(article.state.readingProgress),
       startedAt: now,
       throttleTimer: null,
+      checkpoints: new Map(),
       pendingWrites: new Set()
     };
 
-    scrollContainer.scrollTop = 0;
     const position = props.progressPosition.current;
+    if (position?.articleId !== session.articleId) scrollContainer.scrollTop = 0;
     if (position?.articleId === session.articleId && position.viewport === scrollContainer) {
       position.top = scrollContainer.scrollTop;
     }
@@ -3536,9 +3558,14 @@ function useReaderReadProgress(props: {
     window.addEventListener("pagehide", handlePageHide);
     const stopPreparing = desktopBridge()?.onPrepareToQuit(async () => {
       updateReadProgressActiveDuration(session);
-      await flushReadProgress(session, false, (id, progress, metadata) =>
-        onReadProgressRef.current(id, progress, metadata, { requireSuccess: true }));
+      if (session.lastFailure && session.lastFailure.progress === session.highestReached) {
+        session.pendingProgress = session.lastFailure.progress;
+        session.sentThresholds.delete(session.lastFailure.progress);
+      }
+      await flushReadProgress(session, false, (id, progress, metadata, options) =>
+        onReadProgressRef.current(id, progress, metadata, { ...options, requireSuccess: true }));
       await Promise.all([...session.pendingWrites]);
+      if (session.lastFailure) throw session.lastFailure.error;
       clearReadProgressTimer(session);
     });
 
@@ -3690,13 +3717,23 @@ function sendReadProgress(
   session.lastSentAt = now;
   session.pendingProgress = null;
   markSentThresholds(session, progress);
-  const result = onReadProgress(session.articleId, progress, readProgressMetadata(session, now), {
-    keepalive
+  let checkpoint = session.checkpoints.get(progress);
+  if (!checkpoint) {
+    const bytes = crypto.getRandomValues(new Uint8Array(16));
+    const id = Array.from(bytes, b => b.toString(16).padStart(2, "0")).join("");
+    checkpoint = { id, metadata: readProgressMetadata(session, now) };
+    session.checkpoints.set(progress, checkpoint);
+  }
+  const result = onReadProgress(session.articleId, progress, checkpoint.metadata, {
+    clientActionId: checkpoint.id, keepalive
   });
   if (result) {
-    const saved = result.catch(error => {
-      session.pendingProgress = maxThreshold(session.pendingProgress, progress);
-      for (const threshold of session.sentThresholds) { if (threshold >= progress) session.sentThresholds.delete(threshold); }
+    const saved = result.then(() => {
+      if (session.lastFailure && progress >= session.lastFailure.progress) session.lastFailure = undefined;
+    }, error => {
+      // Do not turn a definitive rejection into a late write on unmount.
+      // Only the explicit desktop quit handshake may ask for another attempt.
+      if (session.highestReached === progress) session.lastFailure = { progress, error };
       throw error;
     });
     session.pendingWrites.add(saved);

@@ -139,19 +139,29 @@ export class ProfileService {
     this.clusterIdFactory = options.clusterIdFactory ?? randomClusterId;
   }
 
-  processEvent(eventId: string): ProfileUpdateResult {
+  processEvent(eventId: string, refreshedFeeds?: Map<string, boolean>): ProfileUpdateResult {
     const active = this.options.embeddings.findActiveProviderWithIndex();
     const event = this.options.profiles.findEventForIndex(eventId, active?.index.id ?? null);
     if (!event) {
       return emptyResult();
     }
 
-    this.recalculateFeedStats(event.feedId);
-    const profileChanged = active ? this.processProfileEvent(event) : false;
+    // Stats are calculated from the full persisted history, not the prefix
+    // being projected. Reuse only within one unchanged input snapshot.
+    let changed = refreshedFeeds?.get(event.feedId);
+    if (changed === undefined) {
+      changed = this.recalculateFeedStats(event.feedId, !!refreshedFeeds);
+      refreshedFeeds?.set(event.feedId, changed);
+    }
+    // Only a replay whose entire source score is already current can omit
+    // a redundant refresh. A new action can change eligibility even at zero weight.
+    const snapshot = active ? parseSnapshot(this.options.profiles.getTopicSnapshot(event.articleId)) : undefined;
+    const replay = !!(active && snapshot && snapshotHasProcessedEvent(snapshot, active.index.id, event.id));
+    const profileChanged = active && !replay ? this.processProfileEvent(event, snapshot) : false;
 
     return {
       articleIds: [event.articleId],
-      feedStatsChanged: true,
+      feedStatsChanged: changed || !replay,
       profileChanged
     };
   }
@@ -248,7 +258,7 @@ export class ProfileService {
     return { clustersUpdated, clustersDeleted };
   }
 
-  private processProfileEvent(event: ProfileBehaviorEventRow): boolean {
+  private processProfileEvent(event: ProfileBehaviorEventRow, knownSnapshot?: ProfileSnapshot): boolean {
     if (!event.embeddingIndexId || !event.embeddingContentHash || !event.vectorBlob) {
       return false;
     }
@@ -257,7 +267,7 @@ export class ProfileService {
       return false;
     }
 
-    const snapshot = parseSnapshot(this.options.profiles.getTopicSnapshot(event.articleId));
+    const snapshot = knownSnapshot ?? parseSnapshot(this.options.profiles.getTopicSnapshot(event.articleId));
     if (snapshotHasProcessedEvent(snapshot, event.embeddingIndexId, event.id)) {
       return false;
     }
@@ -715,7 +725,7 @@ export class ProfileService {
     );
   }
 
-  private recalculateFeedStats(feedId: string): void {
+  private recalculateFeedStats(feedId: string, compare = false): boolean {
     const events = this.options.profiles.listFeedBehaviorEvents(feedId);
     let positiveScore = 0;
     let negativeScore = 0;
@@ -759,7 +769,7 @@ export class ProfileService {
     const smoothedPositiveRate =
       (clearPositive + smoothingAlpha * globalPositiveRate) /
       Math.max(clearPositive + clearNegative + smoothingAlpha, 1);
-    this.options.profiles.upsertFeedStats({
+    const stats = {
       feedId,
       positiveScore: positiveScore * (clearSignalCount === 0 ? openScale : confidence),
       negativeScore: negativeScore * confidence,
@@ -772,7 +782,10 @@ export class ProfileService {
       smoothedPositiveRate,
       sourceConfidence: confidence,
       now: this.now()
-    });
+    };
+    const changed = !compare || !this.options.profiles.feedStatsMatch(stats);
+    this.options.profiles.upsertFeedStats(stats);
+    return changed;
   }
 }
 

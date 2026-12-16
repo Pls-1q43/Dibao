@@ -24,6 +24,7 @@ type JobDbRow = {
 };
 
 export interface JobRepository {
+  advanceQueued(id: string, runAfter: number, now: number): JobRow | null;
   claimById(id: string, now: number): JobRow | null;
   claimNextDue(now: number, type?: JobType): JobRow | null;
   countByTypeAndStatus(type: JobType, status: JobStatus): number;
@@ -44,6 +45,21 @@ export interface JobRepository {
 
 export class SqliteJobRepository implements JobRepository {
   constructor(private readonly db: DibaoDatabase) {}
+
+  advanceQueued(id: string, runAfter: number, now: number): JobRow | null {
+    // Neither failure backoff nor the foreground gate is a coalescing delay.
+    this.db.prepare(`update jobs set run_after = ?, updated_at = ?
+      where id = ? and status = 'queued' and attempts = 0 and error is null and run_after > ?`)
+      .run(runAfter, now, id, runAfter);
+    return this.findById(id);
+  }
+
+  nextReaderJobAt(): number | undefined {
+    return this.db.prepare(`select run_after from jobs
+      where status = 'queued' and attempts < max_attempts
+        and type in ('behavior_event_project', 'ranking_recalculate', 'embedding_generate')
+      order by run_after limit 1`).pluck().get() as number | undefined;
+  }
 
   claimById(id: string, now: number): JobRow | null {
     return this.db.transaction(() => {

@@ -82,6 +82,7 @@ export interface ProfileRepository {
   listFeedBehaviorEvents(feedId: string): FeedBehaviorEventRow[];
   updateCluster(input: UpdateInterestClusterInput): InterestClusterRow | null;
   upsertCluster(input: UpsertInterestClusterInput): InterestClusterRow;
+  feedStatsMatch(input: FeedStatsInput): boolean;
   upsertFeedStats(input: FeedStatsInput): void;
   upsertTopicSnapshot(input: {
     articleId: string;
@@ -732,12 +733,25 @@ export class SqliteProfileRepository implements ProfileRepository {
           from behavior_events be
           join articles a on a.id = be.article_id
           left join article_states s on s.article_id = a.id
-          left join article_contents ac on ac.article_id = a.id
+          left join article_contents ac on ac.article_id = a.id and be.event_type = 'read_progress'
           where a.feed_id = ?
           order by be.created_at, be.id
         `
       )
       .all(feedId) as FeedBehaviorEventRow[];
+  }
+
+  feedStatsMatch(input: FeedStatsInput): boolean {
+    return this.db.prepare(`select 1 from feed_stats where feed_id = ?
+      and positive_score = ? and negative_score = ? and open_rate = ?
+      and favorite_rate = ? and not_interested_rate = ? and clear_positive = ?
+      and clear_negative = ? and clear_signal_count = ? and smoothed_positive_rate = ?
+      and source_confidence = ?`).get(
+        input.feedId, input.positiveScore, input.negativeScore, input.openRate,
+        input.favoriteRate, input.notInterestedRate, input.clearPositive ?? 0,
+        input.clearNegative ?? 0, input.clearSignalCount ?? 0, input.smoothedPositiveRate ?? 0,
+        input.sourceConfidence ?? 0
+      ) !== undefined;
   }
 
   upsertFeedStats(input: FeedStatsInput): void {

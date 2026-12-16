@@ -55,12 +55,13 @@ export class SqliteArticleActionRepository implements ArticleActionRepository {
     input: PreparedRecordArticleActionInput,
     readLaterRemovalAt?: () => number | undefined
   ) => RecordArticleActionResult | null;
+  private readonly recordProgressTransaction: SqliteArticleActionRepository["recordTransaction"];
   private readonly recordManyTransaction: (
     inputs: PreparedRecordArticleActionInput[]
   ) => Array<RecordArticleActionResult | null>;
 
-  constructor(private readonly db: DibaoDatabase) {
-    this.recordTransaction = this.db.transaction((input, readLaterRemovalAt) => {
+  constructor(private readonly db: DibaoDatabase, private readonly options: { online?: boolean } = {}) {
+    const record = this.db.transaction((input: PreparedRecordArticleActionInput, readLaterRemovalAt?: () => number | undefined) => {
       if (!this.articleExists(input.articleId)) {
         return null;
       }
@@ -96,6 +97,8 @@ export class SqliteArticleActionRepository implements ArticleActionRepository {
       }
       return { state, eventId: input.eventId };
     });
+    this.recordTransaction = record;
+    this.recordProgressTransaction = record.immediate;
     this.recordManyTransaction = this.db.transaction((inputs: PreparedRecordArticleActionInput[]) =>
       inputs.map((input) => this.recordTransaction(input))
     );
@@ -105,7 +108,8 @@ export class SqliteArticleActionRepository implements ArticleActionRepository {
     input: RecordArticleActionInput,
     readLaterRemovalAt?: () => number | undefined
   ): RecordArticleActionResult | null {
-    return this.recordTransaction({
+    const write = input.type === "read_progress" ? this.recordProgressTransaction : this.recordTransaction;
+    return write({
       ...input,
       now: input.now ?? Date.now(),
       eventId: input.eventId ?? randomUUID()
@@ -188,6 +192,21 @@ export class SqliteArticleActionRepository implements ArticleActionRepository {
       .run(articleId, now);
   }
 
+  // The caller already holds the writer. A worker may be processing a batch it
+  // read just before this transaction, so compare with the tail as well as the
+  // cursor. Preserve action/state timestamps and historical import semantics.
+  private onlineEventTime(input: PreparedRecordArticleActionInput): number {
+    if (!this.options.online) return input.now;
+    return this.db.prepare(`
+      with tail as (select created_at, id from behavior_events order by created_at desc, id desc limit 1),
+      watermark(t, id) as (
+        select created_at, id from tail union all
+        select last_created_at, last_event_id from behavior_projection_cursors where projector_id = 'profile'
+      )
+      select max(@now, coalesce(max(t + (id >= @eventId)), @now)) from watermark
+    `).pluck().get({ now: input.now, eventId: input.eventId }) as number;
+  }
+
   private insertBehaviorEvent(
     input: Required<Omit<RecordArticleActionInput, "progress" | "metadata">> &
       Pick<RecordArticleActionInput, "progress" | "metadata">,
@@ -213,7 +232,7 @@ export class SqliteArticleActionRepository implements ArticleActionRepository {
         input.type,
         eventWeight,
         serializeMetadata(input),
-        input.now
+        this.onlineEventTime(input)
       );
   }
 

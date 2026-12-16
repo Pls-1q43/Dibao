@@ -32,6 +32,8 @@ export type JobRunnerOptions = {
   maxJobsPerDrain?: number;
   // Reserve one claim for a due job of this type after four ordinary claims.
   reservedJobType?: JobType;
+  reserveEmbeddingSlot?: boolean;
+  nextReaderJobAt?: () => number | undefined;
   onError?: (error: unknown) => void;
   onEvent?: (event: JobRunnerEvent) => void;
 };
@@ -62,6 +64,7 @@ export class JobRunner {
   private isDraining = false;
   private stopped = false;
   private ordinaryClaims = 0;
+  private feedsSinceEmbedding = 0;
 
   constructor(private readonly options: JobRunnerOptions) {
     this.now = options.now ?? Date.now;
@@ -111,6 +114,10 @@ export class JobRunner {
       return 0;
     }
 
+    if (this.followUpTimer) {
+      clearTimeout(this.followUpTimer);
+      this.followUpTimer = null;
+    }
     this.isDraining = true;
     let completed = 0;
 
@@ -129,6 +136,12 @@ export class JobRunner {
       Number.isFinite(this.maxJobsPerDrain)
     ) {
       this.scheduleDrain(0);
+    } else if (this.interval && this.options.nextReaderJobAt) {
+      const due = this.options.nextReaderJobAt();
+      if (due !== undefined) {
+        const delay = due - this.now();
+        if (delay < this.pollIntervalMs) this.scheduleDrain(Math.max(1, delay));
+      }
     }
 
     return completed;
@@ -141,7 +154,12 @@ export class JobRunner {
     const reservedJob = reservedJobType && this.ordinaryClaims >= ORDINARY_CLAIMS_PER_RESERVED_SLOT
       ? jobs.claimNextDue(now, reservedJobType)
       : null;
-    const job = reservedJob ?? jobs.claimNextDue(now);
+    // A large refresh can queue every feed before the first vector batch.
+    // Keep the existing rank reservation first, then interleave due vectors.
+    const vector = !reservedJob && this.options.reserveEmbeddingSlot &&
+      this.feedsSinceEmbedding >= ORDINARY_CLAIMS_PER_RESERVED_SLOT
+      ? jobs.claimNextDue(now, "embedding_generate") : null;
+    const job = reservedJob ?? vector ?? jobs.claimNextDue(now);
     if (!job) {
       return null;
     }
@@ -150,6 +168,8 @@ export class JobRunner {
         ? 0
         : Math.min(ORDINARY_CLAIMS_PER_RESERVED_SLOT, this.ordinaryClaims + 1);
     }
+    if (job.type === "embedding_generate") this.feedsSinceEmbedding = 0;
+    if (job.type === "feed_refresh") this.feedsSinceEmbedding++;
     this.emit({ event: "claimed", job: eventJob(job) });
 
     const handler = this.options.handlers[job.type] ?? (
