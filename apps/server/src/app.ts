@@ -1472,14 +1472,13 @@ export function buildServer(options: BuildServerOptions = {}) {
       return sendApiError(reply, 401, "UNAUTHORIZED", "Authentication required");
     }
 
-    if (
-      (coreDatabaseMigrationService.isBlocking() || derivedDataUpgradeService.isBlocking()) &&
-      !isUpgradeAllowedRoute(request.method, request.routeOptions.url)
-    ) {
-      const isCoreMigrationBlocking = coreDatabaseMigrationService.isBlocking();
-      const status = isCoreMigrationBlocking
-        ? coreDatabaseMigrationService.getStatus()
-        : derivedDataUpgradeService.getStatus();
+    // Setup reports the live upgrade state itself. Never share a scan across
+    // requests: the worker can change the index or the contract at any time.
+    if (isUpgradeAllowedRoute(request.method, request.routeOptions.url)) return;
+    const core = coreDatabaseMigrationService.getStatus();
+    const status = core.blocking ? core : derivedDataUpgradeService.getStatus();
+    if (status.blocking) {
+      const isCoreMigrationBlocking = core.blocking;
       return sendApiError(
         reply,
         423,

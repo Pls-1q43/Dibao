@@ -2609,7 +2609,11 @@ export function ArticleDetailPanel(props: {
           </header>
 
           {props.progressNotice && !props.article.readerListPreview ? (
-            <div className={styles.progressNotice} data-testid="reader-progress-notice">
+            <div
+              key={`${props.article.id}:${props.progressNotice.progress}:${props.progressNotice.busy}`}
+              className={styles.progressNotice}
+              data-testid="reader-progress-notice"
+            >
               <div className={styles.actionError} role="alert">
                 {formatPercent(props.progressNotice.progress)} · {t.feedManagement.actions.save} · {props.progressNotice.busy
                   ? `${t.fullContentPreview.statuses.failed}　${t.errors.api.databaseBusy}`

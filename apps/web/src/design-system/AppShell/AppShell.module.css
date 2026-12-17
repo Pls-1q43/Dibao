@@ -2320,9 +2320,16 @@
   background: var(--reader-background, var(--color-surface));
 }
 
+/* Announce in the viewport, then keep the same notice in the header gap
+   rather than permanently covering the first visible line of text. */
+@keyframes returnProgressNotice {
+  to { top: auto; }
+}
+
 .progressNotice {
   position: sticky;
   top: 40px;
+  animation: returnProgressNotice 0s 5s forwards;
   height: 0;
   z-index: 6;
   pointer-events: none;

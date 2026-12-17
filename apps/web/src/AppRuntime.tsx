@@ -609,6 +609,8 @@ export function App() {
   const hasScheduledOfflineRefresh = useRef<string | null>(null);
   const offlineTargetRefreshTimer = useRef<number | null>(null);
   const hasLoadedSettingsForSession = useRef(false);
+  const [startingReader, setStartingReader] = useState(false);
+  const deferReaderExtras = startingReader && appPage.type === "reader" && !isUsingOfflineData;
   const hasAppliedDefaultHomeViewForSession = useRef(false);
   const appPageRef = useRef<AppPage>(appPage);
   const appStageRef = useRef<AppStage>(appStage);
@@ -952,6 +954,7 @@ export function App() {
       hasScheduledOfflineRefresh.current = null;
     }
     hasLoadedSettingsForSession.current = false;
+    setStartingReader(false);
     hasAppliedDefaultHomeViewForSession.current = hasExplicitUrlPageIntent.current;
     onlineOpenAttempts.current.clear();
     onlineOpenVisit.current = { articleId: null, attempted: false, failed: false };
@@ -1298,6 +1301,7 @@ export function App() {
 
     let cancelled = false;
 
+    const sessionVersion = authSessionVersion.current;
     async function loadSetupStatus() {
       setAuthError(null);
 
@@ -1306,15 +1310,35 @@ export function App() {
           const status = await withRequestTimeout(AUTH_GATE_REQUEST_TIMEOUT_MS, (signal) =>
             dibaoApi.getSetupStatus(signal)
           );
+          if (cancelled || manualOfflineMode.current || sessionVersion !== authSessionVersion.current) return;
+          const nextStage = stageForSetupStatus(status);
           if (status.setupCompleted && !status.coreDatabaseMigration?.blocking && !status.derivedDataUpgrade?.blocking) {
             const settings = await withRequestTimeout(AUTH_GATE_REQUEST_TIMEOUT_MS, signal => dibaoApi.getSettings(signal));
-            if (cancelled || manualOfflineMode.current) return;
+            if (cancelled || manualOfflineMode.current || sessionVersion !== authSessionVersion.current) return;
             applySettings(settings);
+            if (nextStage.type === "reader" && !isUsingOfflineData) {
+              // Use this authenticated response for the initial route too. Don't
+              // open a recommendation session before resolving a latest home.
+              hasLoadedSettingsForSession.current = true;
+              setIsSettingsLoading(false);
+              setSettingsError(null);
+              if (offlineScope) void updateOfflineProfile(offlineScope, { settings });
+              const page = appPageRef.current;
+              if (!hasAppliedDefaultHomeViewForSession.current && !hasExplicitUrlPageIntent.current &&
+                  page.type === "reader" && page.view !== settings.ui.defaultHomeView) {
+                resetArticleListForPendingQuery();
+                setAppPage({ type: "reader", view: settings.ui.defaultHomeView });
+              }
+              hasAppliedDefaultHomeViewForSession.current = true;
+              if (page.type === "reader") {
+                setIsArticlesLoading(true);
+                setStartingReader(true);
+              }
+            }
           }
           if (!cancelled && !manualOfflineMode.current) {
             markServerAvailable();
             setDerivedDataUpgrade(status.coreDatabaseMigration ?? status.derivedDataUpgrade ?? null);
-            const nextStage = stageForSetupStatus(status);
             if (nextStage.type === "welcome") {
               resetReaderState();
             }
@@ -1345,6 +1369,8 @@ export function App() {
   }, [
     appStage.type,
     authGateRetryToken,
+    isUsingOfflineData,
+    offlineScope,
     applySettings,
     markServerAvailable,
     offerOfflineModeForError,
@@ -1394,8 +1420,20 @@ export function App() {
     };
   }, [appStage.type, t.errors.api]);
 
+  // Give the first list the first socket turn. A slow or failed list must
+  // never keep the navigation and plugins waiting for its full timeout.
   useEffect(() => {
-    if (appStage.type !== "reader" || isUsingOfflineData) {
+    if (!startingReader) return;
+    if (!deferReaderExtras || !isArticlesLoading || appStage.type !== "reader") {
+      setStartingReader(false);
+      return;
+    }
+    const timer = window.setTimeout(() => setStartingReader(false), 500);
+    return () => window.clearTimeout(timer);
+  }, [appStage.type, deferReaderExtras, isArticlesLoading, startingReader]);
+
+  useEffect(() => {
+    if (appStage.type !== "reader" || isUsingOfflineData || deferReaderExtras) {
       return;
     }
 
@@ -1420,7 +1458,7 @@ export function App() {
     return () => {
       cancelled = true;
     };
-  }, [appStage.type, isUsingOfflineData, t.errors.api]);
+  }, [appStage.type, deferReaderExtras, isUsingOfflineData, t.errors.api]);
 
   useEffect(() => {
     appPageRef.current = appPage;
@@ -2243,7 +2281,7 @@ export function App() {
   }, [markServerAvailable, offerOfflineModeForError, t.articles.loadingSlow, t.errors.api]);
 
   useEffect(() => {
-    if (appStage.type !== "reader" || isUsingOfflineData) {
+    if (appStage.type !== "reader" || isUsingOfflineData || deferReaderExtras) {
       return;
     }
 
@@ -2253,7 +2291,7 @@ export function App() {
     }
 
     void Promise.all([loadFeedFolders(), loadFeeds()]);
-  }, [appPage.type, appStage.type, loadFeedDiagnostics, loadFeedFolders, loadFeeds]);
+  }, [appPage.type, appStage.type, deferReaderExtras, isUsingOfflineData, loadFeedDiagnostics, loadFeedFolders, loadFeeds]);
 
   useEffect(() => {
     if (appStage.type !== "reader" || appPage.type !== "reader") {
