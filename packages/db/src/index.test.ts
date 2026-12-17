@@ -1785,6 +1785,20 @@ describe("db package", () => {
         "article_cosine_axis",
         "article_l2_near"
       ]);
+      expect(vectorStore.listCosineUpgradePlans()).toEqual([]);
+      // Capacity is not cardinality. Leave a hole without touching the two
+      // logical tables and check both the transaction and its rollback.
+      db.exec("begin immediate");
+      try {
+        db.exec(`delete from vec_articles_index_vec_metric where rowid =
+          (select min(vec_rowid) from article_vector_rows where embedding_index_id = 'index_vec_metric')`);
+        expect(vectorStore.listCosineUpgradePlans()).toMatchObject([
+          { embeddingIndexId: "index_vec_metric", reason: "vector_row_count_mismatch" }
+        ]);
+      } finally {
+        db.exec("rollback");
+      }
+      expect(vectorStore.listCosineUpgradePlans()).toEqual([]);
       expect(
         (
           db

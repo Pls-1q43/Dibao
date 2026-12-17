@@ -225,6 +225,8 @@ export class SqliteProfileRepository implements ProfileRepository {
       return [];
     }
 
+    // An embedding batch names its articles. Avoid a full live-article
+    // index walk for each small batch; unary + keeps the same NULL test.
     const placeholders = input.articleIds.map(() => "?").join(", ");
     return (
       this.db
@@ -232,7 +234,7 @@ export class SqliteProfileRepository implements ProfileRepository {
           `
             ${profileEventSelect()}
             where a.id in (${placeholders})
-              and a.deleted_at is null
+              and +a.deleted_at is null
               and a.status != 'deleted'
               and f.deleted_at is null
               and f.enabled = 1

@@ -201,7 +201,10 @@ export class FeedRefreshService {
     // A single large RSS transaction keeps SQLite's only writer lock for the
     // full feed/FTS write. Bound each lock window so the HTTP process can serve
     // session and list reads between batches.
-    for (const items of chunkItems(input.parsed.items, FEED_WRITE_BATCH_SIZE)) {
+    let batchSize = FEED_WRITE_BATCH_SIZE;
+    for (let offset = 0; offset < input.parsed.items.length;) {
+      const items = input.parsed.items.slice(offset, offset + batchSize);
+      offset += items.length;
       const prepared = items.map(item => {
         const feedContentHash = effectiveContentHash({
           title: item.title,
@@ -261,9 +264,11 @@ export class FeedRefreshService {
         return result;
       };
       const { articles } = this.options;
+      const writeStart = performance.now();
       const batch = this.options.db.transaction(() =>
         articles.withFeedBatchIndexing ? articles.withFeedBatchIndexing(write) : write()
       ).immediate();
+      const writeMs = performance.now() - writeStart;
       for (const record of batch) {
         const existingIndex = recordIndexByArticleId.get(record.article.id);
         if (existingIndex === undefined) {
@@ -281,8 +286,15 @@ export class FeedRefreshService {
       }
       // Let another process take the WAL writer between batches. An immediate
       // alone can reacquire it on the same turn, starving online actions.
-      if (input.parsed.items.length > FEED_WRITE_BATCH_SIZE) await yieldTimer(1);
-      else await delayImmediate();
+      if (offset < input.parsed.items.length) {
+        // On a constrained host leave at least two 4ms reader retry turns
+        // after an expensive commit. Shrink only slow batches, not the feed.
+        if (writeMs > 60) batchSize = Math.max(2, Math.floor(batchSize / 2));
+        else if (writeMs < 15) batchSize = Math.min(FEED_WRITE_BATCH_SIZE, batchSize + 1);
+        await yieldTimer(writeMs >= 20 ? 10 : 1);
+      } else {
+        await delayImmediate();
+      }
     }
 
     this.options.feeds.recordFetchSuccess(feed.id, fetchedAt);
@@ -387,14 +399,6 @@ export class FeedRefreshService {
       fullContent
     };
   }
-}
-
-function chunkItems<T>(items: readonly T[], size: number): T[][] {
-  const chunks: T[][] = [];
-  for (let offset = 0; offset < items.length; offset += size) {
-    chunks.push(items.slice(offset, offset + size));
-  }
-  return chunks;
 }
 
 function normalizeHttpFeedUrl(input: string): string {

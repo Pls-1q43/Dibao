@@ -310,9 +310,7 @@ export class SqliteVecVectorStore implements VectorStore {
         return [upgradePlan(index, embeddingCount, "row_mapping_mismatch")];
       }
 
-      const vectorRowCount = countRow(
-        this.db.prepare(`select count(*) as count from ${quoteIdentifier(index.tableName)}`).get()
-      );
+      const vectorRowCount = this.countVectorRows(index.tableName, existing.sql);
       return vectorRowCount !== embeddingCount
         ? [upgradePlan(index, embeddingCount, "vector_row_count_mismatch")]
         : [];
@@ -466,6 +464,36 @@ export class SqliteVecVectorStore implements VectorStore {
       });
     }
     return rows.length;
+  }
+
+  private countVectorRows(table: string, sql: string | null): number {
+    const scan = () => countRow(
+      this.db.prepare(`select count(*) as count from ${quoteIdentifier(table)}`).get()
+    );
+    // vec0 0.1.9 scans the occupied slots of every chunk. Count those same
+    // bits, not the allocated capacity (deletes leave holes). Read both its
+    // live bitmap and rowid table inside the caller's existing snapshot.
+    if (!/\busing\s+vec0\s*\(\s*embedding\s+float\[\d+\]\s+distance_metric=cosine\s*\)\s*$/i.test(sql ?? "") ||
+        !this.tableExists(`${table}_info`) || !this.tableExists(`${table}_chunks`) ||
+        !this.tableExists(`${table}_rowids`)) return scan();
+    const version = this.db.prepare(`select value from ${quoteIdentifier(table + "_info")}
+      where key = 'CREATE_VERSION' and value = vec_version()`).pluck().get();
+    if (version !== "v0.1.9") return scan();
+    const chunks = this.db.prepare(`select size, validity from ${quoteIdentifier(table + "_chunks")}`)
+      .all() as Array<{ size: number; validity: Buffer }>;
+    let live = 0;
+    for (const { size, validity } of chunks) {
+      if (!Buffer.isBuffer(validity) || size !== validity.length * 8) return scan();
+      for (const byte of validity) {
+        let bits = byte;
+        while (bits) {
+          bits &= bits - 1;
+          live++;
+        }
+      }
+    }
+    const mapped = this.db.prepare(`select count(*) from ${quoteIdentifier(table + "_rowids")}`).pluck().get();
+    return mapped === live ? live : scan();
   }
 
   private countEmbeddings(embeddingIndexId: string): number {

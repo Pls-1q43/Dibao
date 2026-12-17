@@ -540,10 +540,11 @@ export class SqliteArticleRepository implements ArticleRepository {
   }): ArticleEmbeddingCandidateRow[] {
     const limit = normalizeEmbeddingCandidateLimit(input.limit);
     const params: unknown[] = [input.embeddingIndexId];
-    const articleFilter =
-      input.articleIds && input.articleIds.length > 0
-        ? `and a.id in (${input.articleIds.map(() => "?").join(", ")})`
-        : "";
+    // With a short IN list SQLite may prefer scanning every live article via
+    // deleted_at. Unary + disqualifies that index without changing IS NULL.
+    const articleFilter = input.articleIds?.length
+      ? `+a.deleted_at is null and a.id in (${input.articleIds.map(() => "?").join(", ")})`
+      : "a.deleted_at is null";
 
     if (input.articleIds && input.articleIds.length > 0) {
       params.push(...input.articleIds);
@@ -561,12 +562,12 @@ export class SqliteArticleRepository implements ArticleRepository {
               ac.content_text as contentText,
               coalesce(a.content_hash, a.id || ':' || a.updated_at) as contentHash
             from articles a
-            join feeds f on f.id = a.feed_id
+            ${input.articleIds?.length ? "cross join" : "join"} feeds f on f.id = a.feed_id
             left join article_contents ac on ac.article_id = a.id
             left join article_embeddings ae
               on ae.article_id = a.id
              and ae.embedding_index_id = ?
-            where a.deleted_at is null
+            where ${articleFilter}
               and a.status != 'deleted'
               and f.deleted_at is null
               and f.enabled = 1
@@ -575,7 +576,6 @@ export class SqliteArticleRepository implements ArticleRepository {
                 ae.article_id is null
                 or ae.content_hash != coalesce(a.content_hash, a.id || ':' || a.updated_at)
               )
-              ${articleFilter}
             order by a.discovered_at desc, a.id
             limit ?
           `
