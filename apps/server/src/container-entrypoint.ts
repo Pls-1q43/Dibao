@@ -1,4 +1,7 @@
 import { spawn, type ChildProcess } from "node:child_process";
+import { randomUUID } from "node:crypto";
+
+const readerWriterScope = randomUUID();
 
 type ManagedProcess = {
   name: string;
@@ -72,7 +75,8 @@ function startProcess(
     stdio: "inherit",
     env: {
       ...process.env,
-      ...env
+      ...env,
+      DIBAO_READER_WRITER_SCOPE: useWorkerProcess ? readerWriterScope : ""
     }
   });
   return { name, child };

@@ -2375,6 +2375,7 @@ function handleReaderMediaError(event: SyntheticEvent<HTMLDivElement>): void {
 
 export function ArticleDetailPanel(props: {
   actionError: string | null;
+  openFailed?: boolean;
   progressNotice?: { progress: number; busy: boolean } | null;
   article: ReaderArticleDetail | null;
   articleView: ArticleView;
@@ -2608,16 +2609,18 @@ export function ArticleDetailPanel(props: {
             </div>
           </header>
 
-          {props.progressNotice && !props.article.readerListPreview ? (
+          {(props.openFailed || props.progressNotice) && !props.article.readerListPreview ? (
             <div
-              key={`${props.article.id}:${props.progressNotice.progress}:${props.progressNotice.busy}`}
+              key={`${props.article.id}:${props.openFailed}:${props.progressNotice?.progress}:${props.progressNotice?.busy}`}
               className={styles.progressNotice}
-              data-testid="reader-progress-notice"
+              data-testid={props.progressNotice ? "reader-progress-notice" : "reader-open-notice"}
             >
               <div className={styles.actionError} role="alert">
-                {formatPercent(props.progressNotice.progress)} · {t.feedManagement.actions.save} · {props.progressNotice.busy
+                {props.openFailed ? t.actions.errors.open : null}
+                {props.openFailed && props.progressNotice ? "　" : null}
+                {props.progressNotice ? <>{formatPercent(props.progressNotice.progress)} · {t.feedManagement.actions.save} · {props.progressNotice.busy
                   ? `${t.fullContentPreview.statuses.failed}　${t.errors.api.databaseBusy}`
-                  : t.offlineReading.metrics.unknown}
+                  : t.offlineReading.metrics.unknown}</> : null}
               </div>
             </div>
           ) : null}

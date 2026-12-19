@@ -23,6 +23,7 @@ import {
   type UpsertArticleRankScoreInput
 } from "@dibao/db";
 import { FTRL_ACTIVE_ALPHA_CAP } from "./recommendation-maintenance-service.js";
+import { publishWindow } from "./reader-priority.js";
 
 export interface ArticleRankingRecalculator {
   recalculateArticle(articleId: string): number;
@@ -114,6 +115,7 @@ export type RecommendationRankingServiceOptions = {
   embeddings?: Pick<EmbeddingRepository, "findActiveProviderWithIndex">;
   profiles?: Pick<ProfileRepository, "listClusters">;
   rankings: RankingRepository;
+  workerReaderMarker?: string;
   getRankingSettings?: () => RankingSettingsSnapshot;
   shouldPause?: (checkpoint: {
     processed: number;
@@ -705,27 +707,37 @@ export class RecommendationRankingService implements ArticleRankingRecalculator 
     rankScores: UpsertArticleRankScoreInput[];
     explanations: UpsertArticleRankExplanationInput[];
   }): void {
-    const write = () => {
+    const write = (check: () => void) => {
+      let rows = 0;
+      check();
       if (input.rankContext) {
         this.options.rankings.upsertRankContext(input.rankContext);
       }
+      if (this.options.workerReaderMarker && this.options.db && this.options.rankings.writeRankRows) {
+        this.options.rankings.writeRankRows(input.baseScores, input.rankScores, input.explanations, check);
+        return;
+      }
       for (const score of input.baseScores) {
         this.options.rankings.upsertBaseScore(score);
+        if (++rows % 16 === 0) check();
       }
       for (const score of input.rankScores) {
         this.options.rankings.upsertScore(score);
+        if (++rows % 16 === 0) check();
       }
       for (const explanation of input.explanations) {
         this.options.rankings.upsertExplanation(explanation);
+        if (++rows % 16 === 0) check();
       }
+      check();
     };
 
     if (this.options.db) {
-      this.options.db.transaction(write)();
+      publishWindow(this.options.db, this.options.workerReaderMarker, write);
       return;
     }
 
-    write();
+    write(() => {});
   }
 
   private pauseDecision(

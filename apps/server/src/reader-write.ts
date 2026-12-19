@@ -2,17 +2,23 @@ import type { DibaoDatabase } from '@dibao/db';
 import { performance } from 'node:perf_hooks';
 import { setTimeout as yieldFor } from 'node:timers/promises';
 import { isSqliteBusyError } from './sqlite-errors.js';
+import { readerMarker, ReaderPriority } from './reader-priority.js';
 
 // Do not hold a read snapshot across attempts, sleep in SQLite, or accept a
 // detached write. A failed write must finish rolling back before another try.
 export class ReaderWrite {
   private readonly pending = new Map<string, Promise<unknown>>();
-  constructor(private readonly db: DibaoDatabase) {}
+  private readonly priority?: ReaderPriority;
+  constructor(private readonly db: DibaoDatabase) {
+    const path = readerMarker(process.env.DIBAO_READER_WRITER_SCOPE);
+    if (path) this.priority = new ReaderPriority(path);
+  }
 
   run<T>(id: string, reserveWriter: boolean, record: () => T): T | Promise<T> {
     const prior = this.pending.get(id);
     if (!prior && !reserveWriter) return record();
     const deadline = performance.now() + 250;
+    let signalled = false;
     const attempt = async () => {
       if (prior) await prior.catch(() => undefined);
       if (!reserveWriter) return record();
@@ -27,6 +33,10 @@ export class ReaderWrite {
         } catch (error) {
           if (this.db.inTransaction || !isSqliteBusyError(error)) throw error;
           last = error;
+          if (!signalled && this.priority) {
+            this.priority.enter();
+            signalled = true;
+          }
         } finally {
           this.db.pragma(`busy_timeout = ${timeout}`);
         }
@@ -35,6 +45,7 @@ export class ReaderWrite {
       throw last;
     };
     const result = attempt().finally(() => {
+      if (signalled) this.priority?.leave();
       if (this.pending.get(id) === result) this.pending.delete(id);
     });
     this.pending.set(id, result);

@@ -535,6 +535,7 @@ export function App() {
   const [detailError, setDetailError] = useState<string | null>(null);
   const [explanationError, setExplanationError] = useState<string | null>(null);
   const [listExplanationError, setListExplanationError] = useState<string | null>(null);
+  const [failedOpenId, setFailedOpenId] = useState<string | null>(null);
   const [articleActionError, setArticleActionError] = useState<string | null>(null);
   const [readerCommandError, setReaderCommandError] = useState<string | null>(null);
   const [isMarkingScopeRead, setIsMarkingScopeRead] = useState(false);
@@ -957,6 +958,7 @@ export function App() {
     setStartingReader(false);
     hasAppliedDefaultHomeViewForSession.current = hasExplicitUrlPageIntent.current;
     onlineOpenAttempts.current.clear();
+    setFailedOpenId(null);
     onlineOpenVisit.current = { articleId: null, attempted: false, failed: false };
     openedArticleIds.current.clear();
     ignoredArticleIds.current.clear();
@@ -2599,6 +2601,7 @@ export function App() {
   useEffect(() => {
     let cancelled = false;
     if (onlineOpenVisit.current.articleId !== selectedArticleId) {
+      setFailedOpenId(null);
       onlineOpenVisit.current = { articleId: selectedArticleId, attempted: false, failed: false };
     }
     const visit = onlineOpenVisit.current;
@@ -2666,7 +2669,7 @@ export function App() {
               visit.failed = true;
               await offerOfflineModeForError(error);
               if (sessionVersion === authSessionVersion.current && stillThisVisit()) {
-                setArticleActionError(t.actions.errors.open);
+                setFailedOpenId(articleId);
               }
             });
         }
@@ -5278,6 +5281,7 @@ export function App() {
 
             <ArticleDetailPanel
               actionError={articleActionError}
+              openFailed={!isUsingOfflineData && failedOpenId === selectedArticleId && selectedArticleId !== null}
               progressNotice={progressNotice}
               article={articleDetail}
               articleView={
@@ -5435,6 +5439,7 @@ export function App() {
 
             <ArticleDetailPanel
               actionError={articleActionError}
+              openFailed={!isUsingOfflineData && failedOpenId === selectedArticleId && selectedArticleId !== null}
               progressNotice={progressNotice}
               article={articleDetail}
               articleView={currentArticleView}

@@ -138,6 +138,7 @@ import {
   writeForegroundActivitySignal
 } from "./foreground-activity.js";
 import { FullContentExtractionService } from "./full-content-extraction-service.js";
+import { readerMarker } from "./reader-priority.js";
 import type { HostnameResolver } from "./controlled-fetch.js";
 import {
   InterestClusterLabelService,
@@ -692,6 +693,8 @@ export function buildServer(options: BuildServerOptions = {}) {
   attachServerTelemetryErrorHandler(app);
   const rankingService = new RecommendationRankingService({
     db,
+    workerReaderMarker: options.dedicatedBackgroundWorker
+      ? readerMarker(process.env.DIBAO_READER_WRITER_SCOPE) : undefined,
     embeddings,
     profiles,
     rankings,
