@@ -181,10 +181,12 @@ describe("web API client", () => {
 
     await api.getAuthSession(controller.signal);
     await api.getSetupStatus(controller.signal);
+    await api.getSetupStatus(controller.signal, true);
 
     expect(calls).toEqual([
       { path: "/api/auth/session", signal: controller.signal },
-      { path: "/api/setup/status", signal: controller.signal }
+      { path: "/api/setup/status", signal: controller.signal },
+      { path: "/api/setup/status?includeSettings=true", signal: controller.signal }
     ]);
   });
 

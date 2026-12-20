@@ -1,4 +1,5 @@
 import { generateKeyPairSync } from "node:crypto";
+import { gzipSync, gunzipSync } from "node:zlib";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -131,6 +132,39 @@ describe("server API vertical slice", () => {
         rmSync(signalPath, { force: true });
       }
     }
+  });
+
+  it("negotiates immutable web bundles without changing decoded bytes or security headers", async () => {
+    const webDistDir = createTempDir();
+    mkdirSync(join(webDistDir, "assets"));
+    const js = "console.log('reader');";
+    writeFileSync(join(webDistDir, "assets/app.js"), js);
+    writeFileSync(join(webDistDir, "assets/app.js.gz"), gzipSync(js));
+    writeFileSync(join(webDistDir, "assets/other.css"), "body{}");
+    const db = createFixtureDatabase();
+    const app = buildServer({ db, logger: false, webDistDir });
+    try {
+      for (const encoding of ["br, GZip;q=0.5", "gzip;q=0, *", "notgzip", "gzip;q=0.000", "identity"]) {
+        const result = await app.inject({ url: "/assets/app.js", headers: { "accept-encoding": encoding } });
+        expect(result.statusCode).toBe(200);
+        expect(result.headers.vary).toBe("Accept-Encoding");
+        expect(result.headers["cache-control"]).toContain("immutable");
+        expect(result.headers["x-content-type-options"]).toBe("nosniff");
+        expect(result.headers["content-type"]).toContain("javascript");
+        if (encoding.startsWith("br,")) {
+          expect(result.headers["content-encoding"]).toBe("gzip");
+          expect(gunzipSync(result.rawPayload).toString()).toBe(js);
+        } else {
+          expect(result.headers["content-encoding"]).toBeUndefined();
+          expect(result.body).toBe(js);
+        }
+      }
+      const headers = { "accept-encoding": "gzip" };
+      const head = await app.inject({ method: "HEAD", url: "/assets/app.js", headers });
+      expect(head.headers["content-encoding"]).toBe("gzip");
+      expect(head.body).toBe("");
+      expect((await app.inject({ url: "/assets/other.css", headers })).body).toBe("body{}");
+    } finally { await app.close(); db.close(); }
   });
 
   it("records foreground activity for login requests", async () => {
@@ -2247,6 +2281,14 @@ describe("server API vertical slice", () => {
 
       expect(status.statusCode, status.body).toBe(200);
       expect(status.headers["cache-control"]).toBe("no-store");
+      const url = "/api/setup/status?includeSettings=true";
+      expect((await app.inject({ method: "GET", url })).statusCode).toBe(401);
+      const headers = { cookie: cookieHeaderFromSetCookie(setup.headers["set-cookie"]) };
+      const combined = await app.inject({ method: "GET", url, headers });
+      const settings = await app.inject({ method: "GET", url: "/api/settings", headers });
+      expect(combined.headers["cache-control"]).toBe("no-store");
+      expect(settings.statusCode).toBe(200);
+      expect(combined.json().data).toEqual({ ...status.json().data, settings: settings.json().data });
       expect(status.json()).toEqual({
         data: {
           setupCompleted: true,
@@ -3135,6 +3177,8 @@ describe("server API vertical slice", () => {
         headers: { cookie }
       });
       expect(setupStatus.statusCode, setupStatus.body).toBe(200);
+      const combined = await app.inject({ method: "GET", url: "/api/setup/status?includeSettings=true", headers: { cookie } });
+      expect(combined.json().data).not.toHaveProperty("settings");
       expect(setupStatus.json()).toMatchObject({
         data: {
           derivedDataUpgrade: {
@@ -3201,6 +3245,8 @@ describe("server API vertical slice", () => {
         headers: { cookie }
       });
       expect(setupStatus.statusCode, setupStatus.body).toBe(200);
+      const combined = await app.inject({ method: "GET", url: "/api/setup/status?includeSettings=true", headers: { cookie } });
+      expect(combined.json().data).not.toHaveProperty("settings");
       expect(setupStatus.json()).toMatchObject({
         data: {
           coreDatabaseMigration: {

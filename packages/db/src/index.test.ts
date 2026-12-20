@@ -908,6 +908,22 @@ describe("db package", () => {
     }
   });
 
+  it.each([undefined, "embedding_generate"] as const)("restores FIFO for due, unattempted vector jobs after foreground deferral (%s)", (type) => {
+    const db = openDatabase(tempDatabasePath(), { migrate: true });
+    try {
+      const jobs = new SqliteJobRepository(db);
+      for (const [i, id] of ["early", "later", "last"].entries()) {
+        jobs.enqueue({ id, type: "embedding_generate", payloadJson: "{}", maxAttempts: 3,
+          runAfter: 100 + i, now: 100 + i });
+      }
+      expect(jobs.claimNextDue(100, type)?.id).toBe("early");
+      jobs.defer("early", "foreground", 200, 101);
+      expect(jobs.claimNextDue(199, type)?.id).toBe("later");
+      expect(jobs.claimNextDue(200, type)).toMatchObject({ id: "early", attempts: 1 });
+      expect(jobs.claimNextDue(200, type)?.id).toBe("last");
+    } finally { db.close(); }
+  });
+
   it("claims due jobs by priority before older lower-priority work", () => {
     const db = openDatabase(tempDatabasePath(), { migrate: true });
     try {
@@ -1120,6 +1136,13 @@ describe("db package", () => {
       expect(rows[0]?.nextRefreshAt).toBe(202 * hour);
       expect(rows[2]?.nextRefreshAt).toBe(201 * hour);
       expect(rows[3]?.nextRefreshAt).toBe(200 * hour + 15 * 60_000);
+      for (let i = 0; i < 14; i++) {
+        feeds.upsert({ id: `extra${i}`, title: `extra${i}`, feedUrl: `https://example.com/extra${i}`, now: 1 });
+      }
+      expect(() => [...feeds.readerBatches({})]).toThrow("snapshot");
+      const batches = db.transaction(() => [...feeds.readerBatches({})])();
+      expect(batches.map(batch => batch.length)).toEqual([8, 8, 2]);
+      expect(batches.flat()).toEqual(feeds.list({}));
     } finally {
       db.close();
     }

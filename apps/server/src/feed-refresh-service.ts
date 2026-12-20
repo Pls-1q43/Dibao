@@ -68,6 +68,7 @@ export type FeedRefreshResult = {
 
 export type FeedRefreshServiceOptions = {
   db: DibaoDatabase;
+  readerWaiting?: () => boolean;
   feeds: FeedRepository;
   articles: ArticleRepository;
   fetcher?: FeedFetcher;
@@ -202,22 +203,32 @@ export class FeedRefreshService {
     // full feed/FTS write. Bound each lock window so the HTTP process can serve
     // session and list reads between batches.
     let batchSize = FEED_WRITE_BATCH_SIZE;
-    for (let offset = 0; offset < input.parsed.items.length;) {
-      const items = input.parsed.items.slice(offset, offset + batchSize);
-      offset += items.length;
-      const prepared = items.map(item => {
-        const feedContentHash = effectiveContentHash({
-          title: item.title,
-          summary: item.summary,
-          contentHtml: item.contentHtml,
-          contentText: item.contentText,
-          source: "feed"
-        });
-        return { item, feedContentHash, articleInput: articleInputForFeedItem(feed, item, fetchedAt, feedContentHash) };
+    const waiting = this.options.readerWaiting;
+    const prepare = (item: ParsedFeedItem) => {
+      const feedContentHash = effectiveContentHash({
+        title: item.title,
+        summary: item.summary,
+        contentHtml: item.contentHtml,
+        contentText: item.contentText,
+        source: "feed"
       });
+      return { item, feedContentHash, articleInput: articleInputForFeedItem(feed, item, fetchedAt, feedContentHash) };
+    };
+    const prepared: Array<ReturnType<typeof prepare>> = [];
+    for (let offset = 0; offset < input.parsed.items.length;) {
+      // Keep an interrupted batch's tail. Do not rehash it on every yield.
+      if (!prepared.length) prepared.push(...input.parsed.items.slice(offset, offset + batchSize).map(prepare));
+      const startOffset = offset;
+      // Only the dedicated worker has this hint. Never sleep with the WAL
+      // writer reserved. A stale signal cannot prevent forward progress.
+      if (waiting?.()) await yieldTimer(12);
       const write = () => {
         const result: typeof records = [];
-        for (const { item, feedContentHash, articleInput } of prepared) {
+        for (const [index, { item, feedContentHash, articleInput }] of prepared.entries()) {
+          // Finish FTS for every processed item before yielding the writer.
+          // Move the cursor even for skipped GUID conflicts and tombstones.
+          if (index > 0 && waiting?.()) break;
+          offset++;
           const existingById = this.options.articles.findById(articleInput.id);
           const canonicalUrlHolder =
             articleInput.canonicalUrl &&
@@ -269,6 +280,7 @@ export class FeedRefreshService {
         articles.withFeedBatchIndexing ? articles.withFeedBatchIndexing(write) : write()
       ).immediate();
       const writeMs = performance.now() - writeStart;
+      prepared.splice(0, offset - startOffset);
       for (const record of batch) {
         const existingIndex = recordIndexByArticleId.get(record.article.id);
         if (existingIndex === undefined) {

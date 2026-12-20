@@ -1310,12 +1310,15 @@ export function App() {
       for (let attempt = 0; !cancelled; attempt += 1) {
         try {
           const status = await withRequestTimeout(AUTH_GATE_REQUEST_TIMEOUT_MS, (signal) =>
-            dibaoApi.getSetupStatus(signal)
+            dibaoApi.getSetupStatus(signal, true)
           );
           if (cancelled || manualOfflineMode.current || sessionVersion !== authSessionVersion.current) return;
           const nextStage = stageForSetupStatus(status);
           if (status.setupCompleted && !status.coreDatabaseMigration?.blocking && !status.derivedDataUpgrade?.blocking) {
-            const settings = await withRequestTimeout(AUTH_GATE_REQUEST_TIMEOUT_MS, signal => dibaoApi.getSettings(signal));
+            // Older servers ignore the optional query; keep the separate read for them.
+            const settings = status.settings ?? await withRequestTimeout(
+              AUTH_GATE_REQUEST_TIMEOUT_MS, signal => dibaoApi.getSettings(signal)
+            );
             if (cancelled || manualOfflineMode.current || sessionVersion !== authSessionVersion.current) return;
             applySettings(settings);
             if (nextStage.type === "reader" && !isUsingOfflineData) {
@@ -1422,17 +1425,18 @@ export function App() {
     };
   }, [appStage.type, t.errors.api]);
 
-  // Give the first list the first socket turn. A slow or failed list must
-  // never keep the navigation and plugins waiting for its full timeout.
+  // Leave HTTP/1.1 slots for the first selection and its receipt. Start
+  // secondary reads on a fixed deadline even if the list or detail stalls.
   useEffect(() => {
     if (!startingReader) return;
-    if (!deferReaderExtras || !isArticlesLoading || appStage.type !== "reader") {
+    if (!deferReaderExtras || appStage.type !== "reader") {
       setStartingReader(false);
       return;
     }
-    const timer = window.setTimeout(() => setStartingReader(false), 500);
+    const timer = window.setTimeout(() => setStartingReader(false),
+      currentArticleView === "recommended" ? 950 : 350);
     return () => window.clearTimeout(timer);
-  }, [appStage.type, deferReaderExtras, isArticlesLoading, startingReader]);
+  }, [appStage.type, currentArticleView, deferReaderExtras, startingReader]);
 
   useEffect(() => {
     if (appStage.type !== "reader" || isUsingOfflineData || deferReaderExtras) {
@@ -2127,7 +2131,7 @@ export function App() {
             }
           })
           .catch(() => undefined);
-      }, 300);
+      }, view === "recommended" ? 1250 : 450);
     } catch (error) {
       if (requestVersion !== articleRequestVersion.current) {
         return;
@@ -2372,6 +2376,10 @@ export function App() {
     }
 
     if (appPage.type === "reader" && currentArticleView === "recommended") {
+      if (deferReaderExtras) {
+        setIsRecommendationStatusLoading(true);
+        return;
+      }
       void loadRecommendationSummaryStatus();
       return;
     }
@@ -2388,6 +2396,7 @@ export function App() {
     appPage.type,
     appStage.type,
     currentArticleView,
+    deferReaderExtras,
     isUsingOfflineData,
     loadRecommendationStatus,
     loadRecommendationSummaryStatus
@@ -2406,7 +2415,7 @@ export function App() {
       return;
     }
 
-    if (isArticlesLoading && !recommendationSession && !articles.length) return;
+    if (deferReaderExtras || (isArticlesLoading && !recommendationSession && !articles.length)) return;
     const input = {
       feedId: selectedFeed?.id ?? null,
       folderId: selectedFolder?.id ?? null,
@@ -2485,6 +2494,7 @@ export function App() {
     appStage.type,
     articles.length,
     currentArticleView,
+    deferReaderExtras,
     isArticlesLoading && !recommendationSession && !articles.length,
     isUsingOfflineData,
     recommendationSession?.consumedThrough,

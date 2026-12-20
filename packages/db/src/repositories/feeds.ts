@@ -78,6 +78,20 @@ export class SqliteFeedRepository implements FeedRepository {
   }
 
   list(input: FeedListInput = {}, useBoundedTtlSample = false): FeedRow[] {
+    return this.withIntervals(this.listRows(input), useBoundedTtlSample);
+  }
+
+  // A private read transaction keeps membership and all TTL samples at one
+  // generation while the HTTP process services detail and action requests.
+  *readerBatches(input: FeedListInput): Generator<FeedRow[]> {
+    if (!this.db.inTransaction) throw new Error("Reader batches require a snapshot");
+    const rows = this.listRows(input);
+    for (let start = 0; start < rows.length; start += 8) {
+      yield this.withIntervals(rows.slice(start, start + 8), true);
+    }
+  }
+
+  private listRows(input: FeedListInput): FeedDbRow[] {
     const conditions = ["deleted_at is null"];
     const params: unknown[] = [];
 
@@ -104,6 +118,10 @@ export class SqliteFeedRepository implements FeedRepository {
         `
       )
       .all(...params) as FeedDbRow[];
+    return rows;
+  }
+
+  private withIntervals(rows: FeedDbRow[], useBoundedTtlSample: boolean): FeedRow[] {
     const refreshIntervals = this.refreshIntervalsForFeeds(rows, useBoundedTtlSample);
     return rows.map((row) => this.mapFeed(row, refreshIntervals.get(row.id)));
   }

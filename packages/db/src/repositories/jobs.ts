@@ -137,7 +137,11 @@ export class SqliteJobRepository implements JobRepository {
               and run_after <= ?
               and attempts < max_attempts
               ${type === undefined ? "" : "and type = ?"}
-            order by ${type === undefined ? "priority desc, " : ""}run_after, created_at, id
+            -- A quiet-window deferral changes eligibility, not the original
+            -- place of an unattempted vector batch. Keep retry backoff intact.
+            order by ${type === undefined ? "priority desc, " : ""}
+              case when type = 'embedding_generate' and attempts = 0
+                   then created_at else run_after end, created_at, id
             limit 1
           `
         )

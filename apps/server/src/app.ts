@@ -933,7 +933,18 @@ export function buildServer(options: BuildServerOptions = {}) {
     vectorStore,
     now: options.now
   });
+  const feedWriterMarker = options.dedicatedBackgroundWorker
+    ? readerMarker(process.env.DIBAO_READER_WRITER_SCOPE) : undefined;
   const feedRefreshService = new FeedRefreshService({
+    readerWaiting: feedWriterMarker ? () => {
+      try {
+        const marker = statSync(feedWriterMarker, { throwIfNoEntry: false });
+        const age = marker ? Date.now() - marker.mtimeMs : Infinity;
+        return age >= -1 && age <= 500;
+      } catch {
+        return false; // Scheduling hint only, including after HTTP process failure.
+      }
+    } : undefined,
     db,
     feeds,
     articles,
@@ -2040,7 +2051,16 @@ export function buildServer(options: BuildServerOptions = {}) {
     };
   }
 
-  app.get("/api/setup/status", async () => currentSetupStatus(true));
+  app.get<{ Querystring: { includeSettings?: string } }>("/api/setup/status", async (request) => {
+    const { data } = currentSetupStatus(true);
+    // This route is authenticated but also available during upgrades. Only
+    // combine the two reads after both live upgrade checks have cleared.
+    if (request.query.includeSettings === "true" && data.setupCompleted &&
+        !data.coreDatabaseMigration?.blocking && !data.derivedDataUpgrade?.blocking) {
+      return { data: { ...data, settings: settingsService.getSettings() } };
+    }
+    return { data };
+  });
   app.post("/api/setup/sources/skip", async () => {
     settings.setJson("setup.sources.completed", true, options.now?.() ?? Date.now());
     return currentSetupStatus();
@@ -3029,9 +3049,20 @@ export function buildServer(options: BuildServerOptions = {}) {
       input.enabled = enabled;
     }
 
-    return {
-      data: feeds.listForReader(input).map(mapFeed)
-    };
+    if (!canReadInSlices(db)) return { data: feeds.listForReader(input).map(mapFeed) };
+    const snapshot = openReadSnapshot(db.name);
+    try {
+      snapshot.exec("BEGIN");
+      const data: ReturnType<typeof mapFeed>[] = [];
+      for (const batch of new SqliteFeedRepository(snapshot).readerBatches(input)) {
+        data.push(...batch.map(mapFeed));
+        await yieldReader();
+        if (reply.raw.destroyed) return;
+      }
+      return { data };
+    } finally {
+      snapshot.close();
+    }
   });
 
   app.post<{ Body: DiscoverFeedBody }>("/api/feeds/discover", async (request, reply) => {
@@ -3980,6 +4011,20 @@ function sendStaticFile(reply: FastifyReply, method: string, filePath: string, c
 
 function sendWebStaticFile(reply: FastifyReply, method: string, filePath: string) {
   applyMainAppSecurityHeaders(reply, filePath);
+  // Only immutable web bundles get precompressed representations. Never
+  // compress personalized responses or do compression on first navigation.
+  if (filePath.includes(`${sep}assets${sep}`) && /\.(js|css)$/.test(filePath)) {
+    reply.header("Vary", "Accept-Encoding");
+    const acceptsGzip = reply.request.headers["accept-encoding"]?.split(",").some((part) => {
+      const match = /^gzip(?:\s*;\s*q\s*=\s*(0(?:\.\d{0,3})?|1(?:\.0{0,3})?))?$/i.exec(part.trim());
+      return match !== null && Number(match[1] ?? 1) > 0;
+    });
+    if (acceptsGzip && existsSync(`${filePath}.gz`)) {
+      applyStaticCacheHeaders(reply, filePath);
+      reply.type(contentTypeForStaticFile(filePath)).header("Content-Encoding", "gzip");
+      return reply.send(method === "HEAD" ? undefined : readFileSync(`${filePath}.gz`));
+    }
+  }
   return sendStaticFile(reply, method, filePath);
 }
 

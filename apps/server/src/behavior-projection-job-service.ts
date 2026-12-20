@@ -49,6 +49,9 @@ export type BehaviorProjectionJobServiceOptions = {
 };
 
 export class BehaviorProjectionJobService {
+  // Reuse statement plans on this connection, never query results.
+  private writeCursorStatement?: import("better-sqlite3").Statement;
+
   private readonly now: () => number;
   private readonly jobIdFactory: () => string;
   private readonly batchLimit: number;
@@ -159,23 +162,22 @@ export class BehaviorProjectionJobService {
 
   private writeCursor(event: PendingBehaviorEvent): void {
     const now = this.now();
-    this.options.db
-      .prepare(
-        `
-          insert into behavior_projection_cursors (
-            projector_id,
-            last_created_at,
-            last_event_id,
-            updated_at
-          )
-          values (?, ?, ?, ?)
-          on conflict(projector_id) do update set
-            last_created_at = excluded.last_created_at,
-            last_event_id = excluded.last_event_id,
-            updated_at = excluded.updated_at
-        `
-      )
-      .run(PROFILE_PROJECTOR_ID, event.createdAt, event.id, now);
+    this.writeCursorStatement ??= this.options.db.prepare(
+      `
+        insert into behavior_projection_cursors (
+          projector_id,
+          last_created_at,
+          last_event_id,
+          updated_at
+        )
+        values (?, ?, ?, ?)
+        on conflict(projector_id) do update set
+          last_created_at = excluded.last_created_at,
+          last_event_id = excluded.last_event_id,
+          updated_at = excluded.updated_at
+      `
+    );
+    this.writeCursorStatement.run(PROFILE_PROJECTOR_ID, event.createdAt, event.id, now);
   }
 
   private listPendingEvents(

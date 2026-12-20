@@ -1492,8 +1492,9 @@ export function createDibaoApi(fetcher: ApiFetch = fetch) {
       ).data;
     },
 
-    async getSetupStatus(signal?: AbortSignal): Promise<SetupStatus> {
-      return (await request<SetupStatus>("/api/setup/status", { signal })).data;
+    async getSetupStatus(signal?: AbortSignal, includeSettings = false): Promise<SetupStatus & { settings?: AppSettings }> {
+      const path = includeSettings ? "/api/setup/status?includeSettings=true" : "/api/setup/status";
+      return (await request<SetupStatus & { settings?: AppSettings }>(path, { signal })).data;
     },
 
     async skipSetupSources(): Promise<SetupStatus> {

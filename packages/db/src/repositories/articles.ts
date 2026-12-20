@@ -345,9 +345,20 @@ export class SqliteArticleRepository implements ArticleRepository {
     })();
   }
 
+  // Only fixed SQL from the feed write path belongs here. Reuse compiled
+  // statements per connection, never results from an earlier transaction.
+  private readonly feedStatements = new Map<string, import("better-sqlite3").Statement>();
+  private feedStatement(sql: string): import("better-sqlite3").Statement {
+    let statement = this.feedStatements.get(sql);
+    if (!statement) {
+      statement = this.db.prepare(sql);
+      this.feedStatements.set(sql, statement);
+    }
+    return statement;
+  }
+
   findById(id: string): ArticleRow | null {
-    const row = this.db
-      .prepare(
+    const row = this.feedStatement(
         `
           ${baseArticleSelect()}
           where id = ?
@@ -358,8 +369,7 @@ export class SqliteArticleRepository implements ArticleRepository {
   }
 
   findByFeedIdAndCanonicalUrl(feedId: string, canonicalUrl: string): ArticleRow | null {
-    const row = this.db
-      .prepare(
+    const row = this.feedStatement(
         `
           ${baseArticleSelect()}
           where feed_id = ?
@@ -1681,8 +1691,7 @@ export class SqliteArticleRepository implements ArticleRepository {
     // (feed_id, canonical_url) uniqueness, so reuse that row and keep its id, GUID and
     // dedupe key; deriving a new id would orphan read/favorite/ranking state.
     if (!existingById && existingByUrl) {
-      this.db
-        .prepare(
+      this.feedStatement(
           `
             update articles
             set
@@ -1722,8 +1731,7 @@ export class SqliteArticleRepository implements ArticleRepository {
       return reused;
     }
 
-    this.db
-      .prepare(
+    this.feedStatement(
         `
           insert into articles (
             id,
@@ -1791,15 +1799,13 @@ export class SqliteArticleRepository implements ArticleRepository {
   upsertContent(input: UpsertArticleContentInput): UpsertArticleContentResult {
     const now = input.now ?? Date.now();
     const result = this.db.transaction((): UpsertArticleContentResult => {
-      const current = this.db
-        .prepare("select content_hash as contentHash from articles where id = ?")
+      const current = this.feedStatement("select content_hash as contentHash from articles where id = ?")
         .get(input.articleId) as { contentHash: string | null } | undefined;
       const nextHash = input.contentHash ?? null;
       const shouldUpdateHash = input.contentHash !== undefined;
       const contentHashChanged = shouldUpdateHash && (current?.contentHash ?? null) !== nextHash;
 
-      this.db
-        .prepare(
+      this.feedStatement(
           `
             insert into article_contents (
               article_id,
@@ -1831,8 +1837,7 @@ export class SqliteArticleRepository implements ArticleRepository {
         );
 
       if (shouldUpdateHash && contentHashChanged) {
-        this.db
-          .prepare(
+        this.feedStatement(
             `
               update articles
               set content_hash = ?, updated_at = ?
@@ -1861,8 +1866,8 @@ export class SqliteArticleRepository implements ArticleRepository {
       const result = write();
       if (ids.size) {
         const keys = JSON.stringify([...ids]);
-        this.db.prepare("delete from article_fts where article_id in (select value from json_each(?))").run(keys);
-        this.db.prepare(`
+        this.feedStatement("delete from article_fts where article_id in (select value from json_each(?))").run(keys);
+        this.feedStatement(`
           insert into article_fts (article_id, title, summary, content_text)
           select a.id, a.title, coalesce(a.summary, ''), coalesce(ac.content_text, '')
           from json_each(?) batch

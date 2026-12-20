@@ -157,6 +157,44 @@ describe("FeedRefreshService full content maintenance", () => {
 });
 
 describe("FeedRefreshService article identity by canonical URL", () => {
+  it("commits complete FTS rows and keeps advancing across conflicts and tombstones when the reader is waiting", async () => {
+    const db = fixtureDb();
+    try {
+      const feeds = new SqliteFeedRepository(db);
+      const articles = new SqliteArticleRepository(db);
+      const item = (guid: string, title: string, url = guid) => ({ guid, title, link: `https://example.com/${url}` });
+      let xml = rssWithItems([item("a", "original"), item("b", "kept"), item("c", "expired")]);
+      let waiting = false;
+      let commits = 0;
+      const service = new FeedRefreshService({ db, feeds, articles, fetcher: async () => new Response(xml),
+        resolveHostname: publicTestResolver, readerWaiting: () => {
+          if (waiting && !db.inTransaction) {
+            commits++;
+            expect(db.prepare(`select id from articles a where deleted_at is null and status != 'deleted'
+              except select article_id from article_fts`).all()).toEqual([]);
+          }
+          return waiting;
+        } });
+      const first = await service.addFeed({ feedUrl: "https://example.com/feed.xml" });
+      const [a, b, c] = first.articleIds;
+      db.prepare("update articles set deleted_at = 100, status = 'deleted' where id = ?").run(c);
+      db.prepare("insert into article_fts(article_id,title) values (?, 'duplicate')").run(a);
+      waiting = true;
+      xml = rssWithItems([item("b", "moved", "a"), item("c", "ignored"), item("x", "interim", "a"),
+        item("y", "finalized", "a"), item("d", "newest")]);
+      const result = await service.refreshFeed(first.feed.id);
+      expect(commits).toBe(5);
+      expect(result).toMatchObject({ articlesSeen: 5, articlesCreated: 1, articlesUpdated: 2 });
+      expect(result.updatedArticleIds).toEqual([a, a]);
+      expect(result.effectiveContentChangedArticleIds).toEqual([a, ...result.createdArticleIds]);
+      expect(db.prepare("select article_id, title from article_fts order by title").all()).toEqual([
+        { article_id: a, title: "finalized" }, { article_id: b, title: "kept" },
+        { article_id: result.createdArticleIds[0], title: "newest" }
+      ]);
+      expect(db.prepare("select article_id from article_fts where article_fts match 'finalized'").pluck().all()).toEqual([a]);
+    } finally { db.close(); }
+  });
+
   it("reuses one article for a same-batch duplicate URL with different GUIDs", async () => {
     const db = fixtureDb();
     try {
