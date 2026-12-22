@@ -7,6 +7,7 @@ import { classNames, type AuthMode } from "../app/shared.js";
 import type { OfflineModePromptReason } from "../offline/offlineReading.js";
 
 export function PwaStatusBanner(props: {
+  expiredSession?: { onResume: () => void; onDismiss: () => void };
   offlinePrompt: { reason: OfflineModePromptReason; availableCount: number } | null;
   isEnteringOfflineMode: boolean;
   onApplyUpdate: (() => void) | null;
@@ -16,13 +17,25 @@ export function PwaStatusBanner(props: {
 }) {
   const { t } = useI18n();
 
-  if (!props.offlinePrompt && !props.onApplyUpdate) {
+  if (!props.offlinePrompt && !props.onApplyUpdate && !props.expiredSession) {
     return null;
   }
 
   return (
     <div className={styles.pwaStatusStack} aria-live="polite">
-      {props.offlinePrompt ? (
+      {props.expiredSession ? (
+        <div className={styles.pwaStatusBanner} role="status">
+          <span>{t.offlineReading.sessionExpired}</span>
+          <div className={styles.pwaStatusActions}>
+            <button className={styles.pwaStatusButton} type="button" onClick={props.expiredSession.onResume}>
+              {t.offlineReading.signIn}
+            </button>
+            <button className={styles.pwaStatusButtonSecondary} type="button" onClick={props.expiredSession.onDismiss}>
+              {t.offlineReading.keepReading}
+            </button>
+          </div>
+        </div>
+      ) : props.offlinePrompt ? (
         <div className={styles.pwaStatusBanner} role="status">
           <span>
             {props.offlinePrompt.reason === "server-unavailable"
@@ -114,6 +127,7 @@ export function AuthGatePanel(props: {
   loadingLabel?: string;
   mode: AuthMode | "loading";
   onRetryLoading?: () => void;
+  onKeepReading?: () => void;
   onTelemetryEnabledChange?: (enabled: boolean) => void;
   onSubmit?: (mode: AuthMode, username: string, password: string) => void;
   retryLoadingLabel?: string;
@@ -123,6 +137,11 @@ export function AuthGatePanel(props: {
   const [username, setUsername] = useState("");
   const [password, setPassword] = useState("");
 
+  const keepReading = props.onKeepReading ? (
+    <button className={styles.secondaryButton} disabled={props.isSubmitting} onClick={props.onKeepReading} type="button">
+      {t.offlineReading.keepReading}
+    </button>
+  ) : null;
   if (props.mode === "loading") {
     return (
       <section className={styles.authPanel} aria-live="polite">
@@ -136,10 +155,11 @@ export function AuthGatePanel(props: {
         <p>{props.loadingLabel ?? t.auth.loading}</p>
         {props.error ? <p className={styles.errorText}>{props.error}</p> : null}
         {props.error && props.onRetryLoading ? (
-          <button className={styles.secondaryButton} onClick={props.onRetryLoading} type="button">
+          <button className={styles.secondaryButton} disabled={props.isSubmitting} onClick={props.onRetryLoading} type="button">
             {props.retryLoadingLabel ?? t.auth.retry}
           </button>
         ) : null}
+        {keepReading}
       </section>
     );
   }
@@ -207,6 +227,7 @@ export function AuthGatePanel(props: {
       </form>
 
       {props.error ? <p className={styles.errorText}>{props.error}</p> : null}
+      {keepReading}
     </section>
   );
 }

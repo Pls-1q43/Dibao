@@ -4,6 +4,7 @@ import { dibaoVersion } from "@dibao/shared";
 import { isDesktopRuntime, isLocalServiceOffline } from "./desktop.js";
 import {
   ApiRequestError,
+  isSessionChallenge,
   defaultAppSettings,
   dibaoApi,
   userMessageForError,
@@ -599,7 +600,9 @@ export function App() {
   const personalizedDiscoveryRequestId = useRef(0);
   const personalizedDiscoveryRequest = useRef<PersonalizedRelatedRequestContext | null>(null);
   const reconnectInFlight = useRef(false);
-  const serverAvailabilityCheckInFlight = useRef(false);
+  const [sessionNotice, setSessionNotice] = useState<"none" | "expired" | "dismissed">("none");
+  const [resumeFailed, setResumeFailed] = useState(false);
+  const [differentAccount, setDifferentAccount] = useState(false);
   const manualOfflineMode = useRef(false);
   const authSessionVersion = useRef(0);
   const readerSession = authSessionVersion.current;
@@ -928,6 +931,9 @@ export function App() {
     setPendingArticleAction(null);
     setNotice(null);
     setProgressHint(null);
+    setSessionNotice("none");
+    setResumeFailed(false);
+    setDifferentAccount(false);
     if (!preserveOfflineSession) {
       receiptsRef.current.clear();
       authSessionVersion.current += 1;
@@ -1050,6 +1056,7 @@ export function App() {
   ): Promise<boolean> => {
     if (
       isDesktopRuntime() ||
+      offlineReauthenticationScope.current ||
       manualOfflineMode.current ||
       isUsingOfflineData ||
       dismissedOfflinePromptReason.current === reason
@@ -1076,43 +1083,31 @@ export function App() {
     return reason ? offerOfflineMode(reason) : false;
   }, [offerOfflineMode]);
 
-  const checkServerAvailability = useCallback(async (): Promise<boolean> => {
-    if (
-      manualOfflineMode.current ||
-      isUsingOfflineData ||
-      serverAvailabilityCheckInFlight.current
-    ) {
-      return false;
-    }
-    if (isLocalServiceOffline()) {
-      setIsOffline(true);
-      await offerOfflineMode("network-offline");
-      return false;
-    }
-
-    serverAvailabilityCheckInFlight.current = true;
-    try {
-      await withRequestTimeout(AUTH_GATE_REQUEST_TIMEOUT_MS, (signal) =>
-        dibaoApi.getAuthSession(signal)
-      );
-      markServerAvailable();
-      return true;
-    } catch (error) {
-      await offerOfflineModeForError(error);
-      return false;
-    } finally {
-      serverAvailabilityCheckInFlight.current = false;
-    }
-  }, [isUsingOfflineData, markServerAvailable, offerOfflineMode, offerOfflineModeForError]);
+  const requireReaderLogin = useCallback((mismatch = false) => {
+    // Natural expiry is not logout. Keep the scoped cache, revocation watcher
+    // and queue, but never replay them under another account.
+    const resume = offlineReadingEnabled && offlineScope !== null;
+    resetReaderState(resume);
+    offlinePromptRequestId.current += 1;
+    offlineReauthenticationScope.current = resume ? offlineScope : null;
+    setDifferentAccount(mismatch);
+    setOfflineModePrompt(null);
+    setAuthError(!resume ? t.errors.api.signInRequired : mismatch || !offlineSummary.availableCount
+      ? t.offlineReading.sameAccount
+      : t.offlineReading.sessionExpired);
+    setAppStage({ type: "login" });
+  }, [offlineReadingEnabled, offlineScope, offlineSummary.availableCount, resetReaderState, t]);
 
   const handleEnterOfflineMode = useCallback(async () => {
-    if (!offlineModePrompt || isEnteringOfflineMode) return;
-    const reason = offlineModePrompt.reason;
+    const resumeScope = offlineReauthenticationScope.current;
+    if ((!offlineModePrompt && !resumeScope) || isEnteringOfflineMode || isAuthSubmitting) return;
+    const reason = offlineModePrompt?.reason;
     setIsEnteringOfflineMode(true);
     offlinePromptRequestId.current += 1;
     try {
       const bootstrap = await readOfflineBootstrap();
-      if (!bootstrap?.snapshot) return;
+      if (!bootstrap?.snapshot || (resumeScope && (resumeScope !== bootstrap.profile.scopeKey ||
+          resumeScope !== offlineReauthenticationScope.current))) return;
       manualOfflineMode.current = true;
       const activated = await applyOfflineBootstrap(bootstrap, reason === "server-unavailable"
         ? "server-unavailable"
@@ -1123,6 +1118,11 @@ export function App() {
         manualOfflineMode.current = false;
         return;
       }
+      if (resumeScope) {
+        offlineReauthenticationScope.current = null;
+        setSessionNotice("dismissed");
+        setResumeFailed(false);
+      }
       setOfflineModeActive(bootstrap.profile.scopeKey);
       dismissedOfflinePromptReason.current = null;
       setOfflineModePrompt(null);
@@ -1130,7 +1130,7 @@ export function App() {
     } finally {
       setIsEnteringOfflineMode(false);
     }
-  }, [appStage.type, applyOfflineBootstrap, isEnteringOfflineMode, offlineModePrompt]);
+  }, [appStage.type, applyOfflineBootstrap, isAuthSubmitting, isEnteringOfflineMode, offlineModePrompt]);
 
   const handleDismissOfflinePrompt = useCallback(() => {
     if (offlineModePrompt) dismissedOfflinePromptReason.current = offlineModePrompt.reason;
@@ -1155,7 +1155,10 @@ export function App() {
     const sessionVersion = authSessionVersion.current;
 
     async function loadAuthSession() {
-      if (authSessionInvalidated.current || manualOfflineMode.current || offlineReauthenticationScope.current) return;
+      // Switching data sources changes the offline prompt callbacks. Do not
+      // bootstrap a second session over an already verified reconnect.
+      if (appStage.type !== "auth-loading" || authSessionInvalidated.current ||
+          manualOfflineMode.current || offlineReauthenticationScope.current) return;
       try {
         const bootstrap = isDesktopRuntime() ? null : await readOfflineBootstrap();
         if (!isDesktopRuntime() && bootstrap?.snapshot && isOfflineModeActive(bootstrap.profile.scopeKey)) {
@@ -1246,6 +1249,7 @@ export function App() {
       cancelled = true;
     };
   }, [
+    appStage.type,
     applyOfflineBootstrap,
     authGateRetryToken,
     invalidateOfflineSession,
@@ -1351,7 +1355,11 @@ export function App() {
           }
           return;
         } catch (error) {
-          if (cancelled || manualOfflineMode.current) return;
+          if (cancelled || manualOfflineMode.current || sessionVersion !== authSessionVersion.current) return;
+          if (!isDesktopRuntime() && isSessionChallenge(error)) {
+            requireReaderLogin();
+            return;
+          }
           if (await offerOfflineModeForError(error)) return;
           if (!cancelled) {
             setAuthError(
@@ -1379,6 +1387,7 @@ export function App() {
     applySettings,
     markServerAvailable,
     offerOfflineModeForError,
+    requireReaderLogin,
     resetReaderState,
     t.auth.errors.setupStatus,
     t.errors.api
@@ -1718,6 +1727,13 @@ export function App() {
     setIsOfflineCacheRefreshing(true);
     setOfflineCacheError(null);
     try {
+      // A different tab may have changed the cookie since the reader loaded.
+      const session = await withRequestTimeout(AUTH_GATE_REQUEST_TIMEOUT_MS, signal => dibaoApi.getAuthSession(signal));
+      if (sessionVersion !== authSessionVersion.current || manualOfflineMode.current) return emptyOfflineCacheSummary();
+      if (!session.authenticated || !session.username || offlineScopeKey(session.username) !== offlineScope) {
+        requireReaderLogin(session.authenticated);
+        return emptyOfflineCacheSummary();
+      }
       await syncOfflineArticleActions(offlineScope, dibaoApi);
       if (sessionVersion !== authSessionVersion.current) return emptyOfflineCacheSummary();
       const summary = await refreshOfflineSnapshot(offlineScope, dibaoApi);
@@ -1733,7 +1749,7 @@ export function App() {
     } finally {
       if (sessionVersion === authSessionVersion.current) setIsOfflineCacheRefreshing(false);
     }
-  }, [offlineScope, t.errors.api]);
+  }, [offlineScope, requireReaderLogin, t.errors.api]);
 
   const reconnectToServer = useCallback(async (): Promise<boolean> => {
     if (!offlineScope || isLocalServiceOffline()) return false;
@@ -1755,7 +1771,8 @@ export function App() {
         !session.username ||
         offlineScopeKey(session.username) !== offlineScope
       ) {
-        throw new ApiRequestError(401, "AUTH_REQUIRED", "Authentication required");
+        requireReaderLogin(session.authenticated);
+        return false;
       }
       await syncOfflineArticleActions(offlineScope, dibaoApi);
       if (sessionVersion !== authSessionVersion.current) return false;
@@ -1770,28 +1787,28 @@ export function App() {
       }
       if (sessionVersion !== authSessionVersion.current) return false;
       setOfflineSummary(summary);
-      setOfflineConnectionMode(summary.failedActionCount > 0 ? "sync-failed" : "online");
+      if (summary.failedActionCount || summary.pendingActionCount) {
+        setOfflineConnectionMode("sync-failed");
+        setOfflineCacheError(t.offlineReading.summaries.syncFailed);
+        return false;
+      }
+      const connectedAt = Date.now();
+      await updateOfflineProfile(offlineScope, { lastConnectedAt: connectedAt });
+      if (sessionVersion !== authSessionVersion.current) return false;
+      hasScheduledOfflineRefresh.current = offlineScope;
+      setLastConnectedAt(connectedAt);
+      setSessionNotice("none");
+      setOfflineConnectionMode("online");
       manualOfflineMode.current = false;
       setOfflineModeActive(null);
       setIsUsingOfflineData(false);
       markServerAvailable();
-      const connectedAt = Date.now();
-      setLastConnectedAt(connectedAt);
-      await updateOfflineProfile(offlineScope, { lastConnectedAt: connectedAt });
-      if (sessionVersion !== authSessionVersion.current) return false;
       setArticleError(null);
       return true;
     } catch (error) {
       if (sessionVersion !== authSessionVersion.current) return false;
-      if (error instanceof ApiRequestError && error.status === 401) {
-        // Reauthentication hides cached content without deleting this account's action queue.
-        resetReaderState(true);
-        offlineReauthenticationScope.current = offlineScope;
-        manualOfflineMode.current = true;
-        setOfflineModePrompt(null);
-        setOfflineConnectionMode("sync-failed");
-        setAuthError(userMessageForError(error, t.errors.api));
-        setAppStage({ type: "login" });
+      if (isSessionChallenge(error)) {
+        requireReaderLogin();
         return false;
       }
       const summary = await getOfflineCacheSummary(offlineScope).catch(() => emptyOfflineCacheSummary());
@@ -1807,26 +1824,41 @@ export function App() {
       setOfflineCacheError(userMessageForError(error, t.errors.api));
       return false;
     }
-  }, [invalidateOfflineSession, markServerAvailable, offlineScope, resetReaderState, t.errors.api]);
+  }, [invalidateOfflineSession, markServerAvailable, offlineScope, requireReaderLogin, t]);
 
   const retryOfflineSync = useCallback(async () => {
-    if (!offlineScope || isLocalServiceOffline() || reconnectInFlight.current) return;
+    if (!offlineScope || reconnectInFlight.current) return;
+    const resumeScope = offlineReauthenticationScope.current;
+    if (resumeScope && resumeScope !== offlineScope) return;
     const sessionVersion = authSessionVersion.current;
     reconnectInFlight.current = true;
     setIsExitingOfflineMode(true);
+    if (resumeScope) setResumeFailed(true);
     try {
+      if (isLocalServiceOffline()) {
+        setOfflineCacheError(t.offlineReading.exitUnavailable);
+        return;
+      }
       await retryFailedOfflineActions(offlineScope);
       const summary = await getOfflineCacheSummary(offlineScope);
       if (sessionVersion !== authSessionVersion.current) return;
       setOfflineSummary(summary);
-      await reconnectToServer();
+      const connected = await reconnectToServer();
+      if (connected && resumeScope && offlineReauthenticationScope.current === resumeScope) {
+        offlineReauthenticationScope.current = null;
+        authSessionInvalidated.current = false;
+        setResumeFailed(false);
+        setAppStage({ type: "setup-status-loading" });
+      }
+    } catch (error) {
+      if (sessionVersion === authSessionVersion.current) setOfflineCacheError(userMessageForError(error, t.errors.api));
     } finally {
       if (sessionVersion === authSessionVersion.current) {
         reconnectInFlight.current = false;
         setIsExitingOfflineMode(false);
       }
     }
-  }, [offlineScope, reconnectToServer]);
+  }, [offlineScope, reconnectToServer, t]);
 
   useEffect(() => {
     if (!isOffline || isUsingOfflineData) return;
@@ -1834,45 +1866,74 @@ export function App() {
   }, [isOffline, isUsingOfflineData, offerOfflineMode]);
 
   useEffect(() => {
-    if (
-      appStage.type !== "reader" ||
-      isDesktopRuntime() ||
-      isUsingOfflineData ||
-      !offlineReadingEnabled ||
-      !offlineScope ||
-      offlineSummary.availableCount <= 0
-    ) {
-      return;
-    }
-
-    const checkWhenVisible = () => {
-      if (document.visibilityState !== "hidden") {
-        void checkServerAvailability();
-      }
+    if (appStage.type !== "reader" || isDesktopRuntime()) return;
+    const canReadCache = offlineReadingEnabled && offlineScope && offlineSummary.availableCount > 0;
+    let cancelled = false;
+    let checking = false;
+    const sessionVersion = authSessionVersion.current;
+    const current = () => !cancelled && sessionVersion === authSessionVersion.current &&
+      !reconnectInFlight.current && !offlineReauthenticationScope.current &&
+      manualOfflineMode.current === isUsingOfflineData;
+    const expired = () => {
+      if (isUsingOfflineData) setSessionNotice(value => value === "dismissed" ? value : "expired");
+      else requireReaderLogin();
     };
-    const interval = window.setInterval(
-      checkWhenVisible,
-      SERVER_AVAILABILITY_CHECK_INTERVAL_MS
-    );
-
-    window.addEventListener("focus", checkWhenVisible);
-    window.addEventListener("pageshow", checkWhenVisible);
-    document.addEventListener("visibilitychange", checkWhenVisible);
-
+    async function checkServerAvailability() {
+      if (checking || !current()) return;
+      if (isLocalServiceOffline()) {
+        setIsOffline(true);
+        if (!isUsingOfflineData) await offerOfflineMode("network-offline");
+        return;
+      }
+      checking = true;
+      try {
+        const session = await withRequestTimeout(AUTH_GATE_REQUEST_TIMEOUT_MS, signal =>
+          dibaoApi.getAuthSession(signal)
+        );
+        if (!current()) return;
+        if (session.authenticated === false) expired();
+        else if (session.authenticated && session.username) {
+          if (session.username !== authUsername) requireReaderLogin(true);
+          else {
+            setSessionNotice("none");
+            markServerAvailable();
+          }
+        }
+      } catch (error) {
+        if (!current()) return;
+        if (isSessionChallenge(error)) expired();
+        else if (!isUsingOfflineData) await offerOfflineModeForError(error);
+      } finally {
+        checking = false;
+      }
+    }
+    const checkWhenVisible = () => {
+      if (document.visibilityState !== "hidden") void checkServerAvailability();
+    };
+    // A protected request can come from an earlier session. Check the live
+    // cookie rather than treating every 401/403 as a logout or a network loss.
+    window.addEventListener("dibao:session-challenge", checkWhenVisible);
+    if (canReadCache) {
+      window.addEventListener("focus", checkWhenVisible);
+      window.addEventListener("pageshow", checkWhenVisible);
+      window.addEventListener("online", checkWhenVisible);
+      document.addEventListener("visibilitychange", checkWhenVisible);
+      if (isUsingOfflineData) checkWhenVisible();
+    }
+    // No polling or automatic data-source switch while manually offline.
+    const interval = canReadCache && !isUsingOfflineData
+      ? window.setInterval(checkWhenVisible, SERVER_AVAILABILITY_CHECK_INTERVAL_MS) : undefined;
     return () => {
+      cancelled = true;
       window.clearInterval(interval);
+      window.removeEventListener("dibao:session-challenge", checkWhenVisible);
       window.removeEventListener("focus", checkWhenVisible);
       window.removeEventListener("pageshow", checkWhenVisible);
+      window.removeEventListener("online", checkWhenVisible);
       document.removeEventListener("visibilitychange", checkWhenVisible);
     };
-  }, [
-    appStage.type,
-    checkServerAvailability,
-    isUsingOfflineData,
-    offlineReadingEnabled,
-    offlineScope,
-    offlineSummary.availableCount
-  ]);
+  }, [appStage.type, authUsername, isUsingOfflineData, markServerAvailable, offerOfflineMode, offerOfflineModeForError,
+    offlineReadingEnabled, offlineScope, offlineSummary.availableCount, requireReaderLogin]);
 
   useEffect(() => {
     if (
@@ -2836,7 +2897,8 @@ export function App() {
     try {
       const resumeScope = offlineReauthenticationScope.current;
       if (resumeScope && offlineScopeKey(username.trim()) !== resumeScope) {
-        throw new ApiRequestError(401, "AUTH_REQUIRED", "Authentication required");
+        setAuthError(t.offlineReading.sameAccount);
+        return;
       }
       if (mode === "setup") {
         await dibaoApi.setupAuth(username, password, telemetryEnabled, locale);
@@ -2847,14 +2909,8 @@ export function App() {
       await clearPendingServerLogout();
       if (!isCurrentSession()) return;
       if (resumeScope) {
-        const connected = await reconnectToServer();
-        if (!isCurrentSession()) return;
-        if (connected) {
-          offlineReauthenticationScope.current = null;
-          authSessionInvalidated.current = false;
-          setAuthUsername(username.trim());
-          setAppStage({ type: "setup-status-loading" });
-        }
+        setDifferentAccount(false);
+        await retryOfflineSync();
         return;
       }
       try {
@@ -4673,6 +4729,10 @@ export function App() {
     : null;
   const pwaStatusBanner = (
     <PwaStatusBanner
+      expiredSession={sessionNotice === "expired" && isUsingOfflineData && !isOffline && !isExitingOfflineMode ? {
+        onResume: () => void retryOfflineSync(),
+        onDismiss: () => setSessionNotice("dismissed")
+      } : undefined}
       offlinePrompt={offlineModePrompt}
       isEnteringOfflineMode={isEnteringOfflineMode}
       onApplyUpdate={pwaUpdateApply}
@@ -4832,9 +4892,14 @@ export function App() {
       <main className={styles.authShell}>
         {pwaStatusBanner}
         <AuthGatePanel
-          error={authError}
-          isSubmitting={isAuthSubmitting}
-          mode={appStage.type === "login" ? "login" : "setup"}
+          error={resumeFailed ? isExitingOfflineMode ? null : offlineCacheError ?? t.errors.api.requestFailed : authError}
+          isSubmitting={isAuthSubmitting || isEnteringOfflineMode || isExitingOfflineMode}
+          mode={resumeFailed ? "loading" : appStage.type === "login" ? "login" : "setup"}
+          loadingLabel={isExitingOfflineMode ? t.offlineReading.exitingMode : t.offlineReading.resumeFailed}
+          retryLoadingLabel={t.offlineReading.retry}
+          onRetryLoading={() => void retryOfflineSync()}
+          onKeepReading={offlineReauthenticationScope.current && !differentAccount && offlineReadingEnabled &&
+            offlineSummary.availableCount > 0 ? () => void handleEnterOfflineMode() : undefined}
           onTelemetryEnabledChange={handleTelemetryEnabledChange}
           onSubmit={handleAuthSubmit}
           telemetryEnabled={telemetryEnabled}

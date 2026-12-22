@@ -1296,6 +1296,7 @@ export type ApiErrorMessages = {
   requestFailed: string;
   requestTimeout: string;
   databaseBusy: string;
+  signInRequired: string;
   httpError: (status: number) => string;
 };
 
@@ -1374,7 +1375,24 @@ function pluginApiRequestPath(pluginId: string, path: string): string {
   return requestPath;
 }
 
-export function createDibaoApi(fetcher: ApiFetch = fetch) {
+// Only Dibao's protected-route challenge is a session hint. Login failures,
+// CSRF rejections and provider/plugin credentials have separate meanings.
+export function isSessionChallenge(error: unknown): boolean {
+  return error instanceof ApiRequestError && error.status === 401 &&
+    (error.code === "UNAUTHORIZED" || error.code === "AUTH_REQUIRED");
+}
+
+export function createDibaoApi(fetcher: ApiFetch = fetch, onChallenge?: () => void) {
+  function failure(path: string, status: number, payload: unknown): ApiRequestError {
+    const apiError = isApiErrorPayload(payload) ? payload.error : null;
+    const error = new ApiRequestError(
+      status, apiError?.code ?? "INTERNAL_ERROR", apiError?.message ?? "",
+      apiError?.details, Boolean(apiError?.message)
+    );
+    if (isSessionChallenge(error) && !path.startsWith("/api/auth/")) onChallenge?.();
+    return error;
+  }
+
   async function request<T>(path: string, init: RequestInit = {}): Promise<ApiSuccess<T>> {
     const headers = new Headers(init.headers);
     headers.set("accept", "application/json");
@@ -1392,14 +1410,7 @@ export function createDibaoApi(fetcher: ApiFetch = fetch) {
     const payload = await readJson(response);
 
     if (!response.ok) {
-      const apiError = isApiErrorPayload(payload) ? payload.error : null;
-      throw new ApiRequestError(
-        response.status,
-        apiError?.code ?? "INTERNAL_ERROR",
-        apiError?.message ?? "",
-        apiError?.details,
-        Boolean(apiError?.message)
-      );
+      throw failure(path, response.status, payload);
     }
 
     if (isApiErrorPayload(payload)) {
@@ -1423,14 +1434,7 @@ export function createDibaoApi(fetcher: ApiFetch = fetch) {
 
     if (!response.ok) {
       const payload = parseJsonText(text);
-      const apiError = isApiErrorPayload(payload) ? payload.error : null;
-      throw new ApiRequestError(
-        response.status,
-        apiError?.code ?? "INTERNAL_ERROR",
-        apiError?.message ?? "",
-        apiError?.details,
-        Boolean(apiError?.message)
-      );
+      throw failure(path, response.status, payload);
     }
 
     return text;
@@ -2543,10 +2547,13 @@ export function createDibaoApi(fetcher: ApiFetch = fetch) {
   };
 }
 
-export const dibaoApi = createDibaoApi();
+export const dibaoApi = createDibaoApi(fetch, () => {
+  if (typeof window !== "undefined") window.dispatchEvent(new Event("dibao:session-challenge"));
+});
 
 export function userMessageForError(error: unknown, messages: ApiErrorMessages): string {
   if (error instanceof ApiRequestError) {
+    if (isSessionChallenge(error)) return messages.signInRequired;
     if (error.code === "DATABASE_BUSY") {
       return messages.databaseBusy;
     }

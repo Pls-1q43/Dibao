@@ -1906,6 +1906,31 @@ describe("web API client", () => {
     });
   });
 
+  it.each([
+    [401, "UNAUTHORIZED", true],
+    [401, "AUTH_REQUIRED", true],
+    [401, "INVALID_CREDENTIALS", false],
+    [401, "PROVIDER_ERROR", false],
+    [403, "CSRF_ORIGIN_MISMATCH", false],
+    [503, "UNAUTHORIZED", false]
+  ] as const)("only reports protected-route challenges: %s %s", async (status, code, expected) => {
+    let hints = 0;
+    const message = "Authentication required";
+    const api = createDibaoApi(async () => new Response(
+      JSON.stringify({ error: { code, message } }), { status }
+    ), () => { hints += 1; });
+    await expect(api.login("reader", "test-only")).rejects.toMatchObject({ status, code });
+    await expect(api.getAuthSession()).rejects.toMatchObject({ status, code });
+    expect(hints).toBe(0);
+    await expect(api.listFeeds()).rejects.toMatchObject({ status, code });
+    expect(hints).toBe(Number(expected));
+    for (const dictionary of Object.values(dictionaries)) {
+      const messages = dictionary.errors.api;
+      expect(userMessageForError(new ApiRequestError(status, code, message), messages))
+        .toBe(expected ? messages.signInRequired : message);
+    }
+  });
+
   it("returns a stable user-facing error message", () => {
     expect(
       userMessageForError(

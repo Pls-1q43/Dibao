@@ -1409,6 +1409,11 @@ export const zhCN = {
     dismiss: "稍后"
   },
   offlineReading: {
+    sessionExpired: "登录已失效。请用原账号重新登录以同步离线操作，也可以继续离线阅读。",
+    signIn: "登录并恢复在线",
+    keepReading: "继续离线阅读",
+    sameAccount: "请用原账号登录，待同步的操作仍保存在本机。",
+    resumeFailed: "已登录，尚未恢复在线。",
     eyebrow: "离线阅读",
     open: (status: string) => `查看离线阅读状态：${status}`,
     close: "关闭离线阅读状态",
@@ -1488,6 +1493,7 @@ export const zhCN = {
       requestFailed: "请求失败，请稍后重试。",
       requestTimeout: "请求超时。系统可能正在处理后台维护，请稍后重试。",
       databaseBusy: "系统正在处理后台维护，请稍后重试。",
+      signInRequired: "请重新登录。",
       httpError: (status: number) => `请求失败（HTTP ${status}）。`
     }
   }
@@ -2908,6 +2914,11 @@ export const enUS = {
     dismiss: "Later"
   },
   offlineReading: {
+    sessionExpired: "Your session expired. Sign in with the same account to sync, or keep reading offline.",
+    signIn: "Sign in and go online",
+    keepReading: "Keep reading offline",
+    sameAccount: "Sign in with the same account. Pending changes remain on this device.",
+    resumeFailed: "Signed in, but not back online yet.",
     eyebrow: "Offline reading",
     open: (status: string) => `View offline reading status: ${status}`,
     close: "Close offline reading status",
@@ -2987,6 +2998,7 @@ export const enUS = {
       requestFailed: "Request failed. Please try again.",
       requestTimeout: "Request timed out. Dibao may be busy with background maintenance.",
       databaseBusy: "Dibao is busy with background maintenance. Please try again shortly.",
+      signInRequired: "Please sign in again.",
       httpError: (status: number) => `Request failed (HTTP ${status}).`
     }
   }
@@ -4396,6 +4408,11 @@ export const jaJP = {
     dismiss: "あとで"
   },
   offlineReading: {
+    sessionExpired: "ログインの有効期限が切れました。同じアカウントでログインして同期するか、オフラインで閲覧を続けられます。",
+    signIn: "ログインしてオンラインに戻る",
+    keepReading: "オフラインで読む",
+    sameAccount: "元のアカウントでログインしてください。未同期の操作は端末に保存されています。",
+    resumeFailed: "ログイン済みですが、まだオンラインに戻っていません。",
     eyebrow: "オフライン閲覧",
     open: (status: string) => `オフライン閲覧の状態を表示：${status}`,
     close: "オフライン閲覧の状態を閉じる",
@@ -4475,6 +4492,7 @@ export const jaJP = {
       requestFailed: "リクエストに失敗しました。もう一度お試しください。",
       requestTimeout: "リクエストがタイムアウトしました。バックグラウンドメンテナンス中の可能性があります。",
       databaseBusy: "邸報はバックグラウンドメンテナンス中です。少し待ってから再試行してください。",
+      signInRequired: "再度ログインしてください。",
       httpError: (status: number) => `リクエストに失敗しました（HTTP ${status}）。`
     }
   }
