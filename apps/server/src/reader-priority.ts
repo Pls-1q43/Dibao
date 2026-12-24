@@ -1,5 +1,35 @@
-import { existsSync, unlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import type { DibaoDatabase } from '@dibao/db';
+
+// Separate from the writer flag: a navigation may yield RSS parsing, but must
+// never roll back a publication or reset the 120s job-age guarantee.
+const NAVIGATION_MS = 2200;
+export function navigationHint(marker: string) {
+  const path = `${marker}-navigation`;
+  let next = 0;
+  return () => {
+    const now = performance.now();
+    if (now < next) return;
+    next = now + 30_000;
+    try {
+      writeFileSync(path, '', { flag: 'wx', mode: 0o600 });
+      setTimeout(() => {
+        try { unlinkSync(path); } catch { /* Expiry also checked by worker. */ }
+      }, NAVIGATION_MS).unref();
+    } catch { /* A missing or stale marker never blocks HTTP. */ }
+  };
+}
+
+export function navigationRemaining(marker: string): number {
+  try {
+    const stamp = statSync(`${marker}-navigation`, { throwIfNoEntry: false });
+    if (stamp) {
+      const age = Date.now() - stamp.mtimeMs;
+      if (age >= -1 && age < NAVIGATION_MS) return NAVIGATION_MS - Math.max(age, 0);
+    }
+  } catch { /* No scheduling hint. */ }
+  return 0;
+}
 
 // Private to a container's HTTP + worker pair. The empty marker is a scheduling
 // hint, never an acknowledgement. No article data, persistent files or DB locks.
@@ -37,20 +67,12 @@ export function publishWindow(db: DibaoDatabase, marker: string | undefined,
   const uninterrupted = () => {};
   if (!marker || db.inTransaction) return publish(uninterrupted);
   const yieldWindow = new Error('Reader waiting');
-  // Immediately yield the first collision. On subsequent attempts a late
-  // arrival should not cause an almost complete window to be discarded.
-  // Leave headroom for scheduling, rollback and the reader's own commit.
+  // Each collision can be a different action with its own short deadline.
+  // A second tap cannot afford a further grace period on a throttled CPU.
+  // Keep the original retry and wall-clock caps for the worker.
   const stopYieldingAt = performance.now() + 2400;
+  const check = () => { if (existsSync(marker)) throw yieldWindow; };
   for (let retry = 0; retry < 12 && performance.now() < stopYieldingAt; retry++) {
-    let waitingSince: number | undefined;
-    const check = () => {
-      if (!existsSync(marker)) {
-        waitingSince = undefined;
-        return;
-      }
-      waitingSince ??= performance.now();
-      if (!retry || performance.now() - waitingSince >= 135) throw yieldWindow;
-    };
     try {
       publish(check);
       return;

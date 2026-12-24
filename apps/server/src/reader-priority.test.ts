@@ -25,19 +25,20 @@ it('publishes only the final window after a reader interrupts a partial write', 
     publishWindow(db, file, check => {
       expect(rows()).toEqual([]);
       insert.run(1, ++attempt);
-      if (attempt === 1) {
+      if (attempt <= 2) {
         priority.enter();
         try { check(); } finally { priority.leave(); }
       }
       insert.run(2, attempt);
     });
-    expect(attempt).toBe(2);
-    expect(rows()).toEqual([{ id: 1, generation: 2 }, { id: 2, generation: 2 }]);
+    // A second independent action colliding with the retry must also win.
+    expect(attempt).toBe(3);
+    expect(rows()).toEqual([{ id: 1, generation: 3 }, { id: 2, generation: 3 }]);
     expect(() => publishWindow(db, file, () => {
       insert.run(3, ++attempt);
       insert.run(2, attempt);
     })).toThrow(/UNIQUE/);
-    expect(attempt).toBe(3);
+    expect(attempt).toBe(4);
     expect(rows()).toHaveLength(2);
     priority.enter();
     try {

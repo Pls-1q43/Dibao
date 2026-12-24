@@ -39,7 +39,11 @@ export class SqliteArticleFtsIndex implements ArticleFtsIndex {
   }
 
   delete(articleId: string): void {
-    this.db.prepare("delete from article_fts where article_id = ?").run(articleId);
+    // See migration 028. Resolve *all* matches, even if an older index has
+    // duplicates. Delete through FTS5 so its postings stay transactional.
+    this.db.prepare(`delete from article_fts where rowid in (
+      select id from article_fts_content where c0 = ?
+    )`).run(articleId);
   }
 
   search(query: string, limit: number = 50): ArticleFtsSearchResult[] {

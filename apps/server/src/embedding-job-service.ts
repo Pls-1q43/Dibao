@@ -298,10 +298,10 @@ export class EmbeddingJobService {
 
     const profileResult = this.options.profile?.processArticleEvents(writtenArticleIds);
     if (profileResult?.profileChanged || profileResult?.feedStatsChanged) {
-      this.options.rankingJobs?.enqueueAll({ delayMs: RANKING_RECALCULATE_REFRESH_DELAY_MS });
+      this.options.rankingJobs?.enqueueAll({ delayMs: RANKING_RECALCULATE_REFRESH_DELAY_MS, vectorsWritten: true });
     } else {
       this.options.rankingJobs?.enqueueArticles(writtenArticleIds, {
-        delayMs: RANKING_RECALCULATE_REFRESH_DELAY_MS
+        delayMs: RANKING_RECALCULATE_REFRESH_DELAY_MS, vectorsWritten: true
       });
     }
   }

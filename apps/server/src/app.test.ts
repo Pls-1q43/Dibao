@@ -6,6 +6,7 @@ import { dirname, join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   loadDefaultMigrations,
+  openReadSnapshot,
   openDatabase,
   runMigrations,
   SqliteAppSettingsRepository,
@@ -3586,6 +3587,33 @@ describe("server API vertical slice", () => {
       await app.close();
       db.close();
     }
+  });
+
+  it.each([true, false])("limits only vector follow-up on a dedicated worker during reading (worker=%s)", async (dedicatedBackgroundWorker) => {
+    const databasePath = tempDatabasePath();
+    const db = openDatabase(databasePath, { migrate: true });
+    const jobs = new SqliteJobRepository(db);
+    let now = 11_000;
+    const app = buildServer({ db, databasePath, logger: false, now: () => now, dedicatedBackgroundWorker,
+      recordForegroundActivity: true, foregroundQuietWindowMs: 30_000, foregroundActivityWriteThrottleMs: 0 });
+    const drain = (app as DibaoServerInstance).drainBackgroundJobsNow!;
+    try {
+      for (const [id, priority] of [["vector", -19], ["ordinary", -20]] as const) {
+        jobs.enqueue({ id, type: "ranking_recalculate", priority, now: 1000, runAfter: 11_000 });
+      }
+      await app.inject({ method: "GET", url: "/api/auth/session" });
+      await drain();
+      expect(jobs.findById("ordinary")).toMatchObject({ attempts: 0, runAfter: 41_000 });
+      expect(jobs.findById("vector")).toMatchObject({ attempts: 0, runAfter: dedicatedBackgroundWorker ? 17_000 : 41_000 });
+      now = 17_000;
+      await app.inject({ method: "GET", url: "/api/auth/session" });
+      await drain();
+      expect(jobs.findById("vector")?.status).toBe(dedicatedBackgroundWorker ? "succeeded" : "queued");
+      expect(jobs.findById("ordinary")?.status).toBe("queued");
+      now = 47_001;
+      await drain();
+      expect(jobs.countByTypeAndStatus("ranking_recalculate", "succeeded")).toBe(2);
+    } finally { await app.close(); db.close(); }
   });
 
   it.each([true, false])("bounds continuous foreground deferral only off the HTTP event loop (worker=%s)", async (dedicatedBackgroundWorker) => {
@@ -7216,6 +7244,58 @@ describe("server API vertical slice", () => {
       await app.close();
       db.close();
     }
+  });
+
+  it("proves global unread visibility for disabled, missing, restored and overflow sources", () => {
+    const file = join(createTempDir(), "count.sqlite");
+    const db = openDatabase(file, { migrate: true });
+    const reader = openReadSnapshot(file);
+    try {
+      const repo = new SqliteArticleRepository(db);
+      const sliced = new SqliteArticleRepository(reader);
+      const count = () => reader.transaction(() => {
+        const total = [...sliced.globalUnreadBatches()].reduce((sum, n) => sum + n, 0);
+        expect(total).toBe(repo.list({ view: "latest", limit: 1 }).unreadCount);
+        return total;
+      })();
+      expect(count()).toBe(0);
+      db.exec(`insert into feeds(id, title, feed_url, enabled, created_at, updated_at)
+        values ('a','A','https://example.org/a',0,1,1), ('z','Z','https://example.org/z',1,1,1);
+        insert into articles(id, feed_id, title, url, discovered_at, dedupe_key, created_at, updated_at)
+        values ('','a','A','a',1,'a',1,1), ('b','z','B','b',1,'b',1,1)`);
+      expect(count()).toBe(2);
+      db.exec("update feeds set deleted_at = 2 where id = 'z'");
+      expect(count()).toBe(1);
+      db.exec("update feeds set deleted_at = null; insert into article_states(article_id, updated_at) values ('',3)");
+      expect(count()).toBe(1);
+      db.exec("pragma foreign_keys = off; update articles set feed_id='missing' where id = 'b'; pragma foreign_keys = on");
+      expect(count()).toBe(0);
+      db.exec(`update articles set feed_id='z' where id = 'b';
+        with recursive seq(i) as (select 1 union all select i+1 from seq where i<2050)
+        insert into feeds(id, title, feed_url, created_at, updated_at)
+          select 'm'||i, 'M', 'https://example.org/m'||i, 1, 1 from seq;
+        insert into articles(id, feed_id, title, url, discovered_at, dedupe_key, created_at, updated_at)
+          select id, id, title, feed_url, 1, id, 1, 1 from feeds where id like 'm%';
+        update feeds set deleted_at = 5 where id = 'z'`);
+      expect(count()).toBe(2050);
+      db.exec("update feeds set deleted_at = null");
+      expect(count()).toBe(2051);
+      db.exec(`with recursive seq(i) as (select 1 union all select i+1 from seq where i<6140)
+        insert into articles(id, feed_id, title, url, discovered_at, dedupe_key, created_at, updated_at)
+          select '读'||i, 'a', 'T', 'u'||i, 1, 'k'||i, 1, 1 from seq`);
+      // Exactly two ranges. Deleting the feed on a different connection
+      // between batches must not change the second half of this snapshot.
+      reader.transaction(() => {
+        const scan = sliced.globalUnreadBatches();
+        const first = scan.next();
+        expect(first).toEqual({ done: false, value: 4095 });
+        db.exec("update feeds set deleted_at=9 where id='a'");
+        expect([...scan]).toEqual([4096]);
+      })();
+      expect(count()).toBe(2051);
+      db.exec("update articles set id=null where id='b'");
+      expect(count()).toBe(2051);
+    } finally { reader.close(); db.close(); }
   });
 
   it("soft deletes feeds and removes their articles from API lists", async () => {

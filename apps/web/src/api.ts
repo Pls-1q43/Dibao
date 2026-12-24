@@ -1,3 +1,5 @@
+import { gateTrace } from "./startupTiming.js";
+
 export type ApiPage = {
   nextCursor: string | null;
 };
@@ -1407,7 +1409,23 @@ export function createDibaoApi(fetcher: ApiFetch = fetch, onChallenge?: () => vo
       credentials: init.credentials ?? "same-origin",
       headers
     });
+    const trace = gateTrace(init.signal);
+    if (trace) {
+      init.signal?.throwIfAborted();
+      trace("headers", response.status);
+      // Gateway error pages aren't Dibao responses. Don't wait on their HTML
+      // and turn a known HTTP 525 into a generic body timeout.
+      if (response.status === 525) {
+        trace("bodySkipped", 525);
+        void response.body?.cancel().catch(() => undefined);
+        throw failure(path, 525, null);
+      }
+    }
     const payload = await readJson(response);
+    if (trace) {
+      init.signal?.throwIfAborted();
+      trace("body", response.status);
+    }
 
     if (!response.ok) {
       throw failure(path, response.status, payload);

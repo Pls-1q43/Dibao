@@ -122,6 +122,9 @@ export const zhCN = {
     errors: {
       session: "无法读取登录状态。",
       setupStatus: "无法读取实例状态。",
+      timeout: "请求超时。",
+      busy: "数据库正忙。",
+      retrying: "正在自动重试。",
       logout: "退出登录失败。",
       logoutPending: "已从本设备退出。服务器恢复连接后会自动完成退出。"
     }
@@ -1626,6 +1629,9 @@ export const enUS = {
     errors: {
       session: "Could not check your session.",
       setupStatus: "Could not read instance status.",
+      timeout: "Request timed out.",
+      busy: "The database is busy.",
+      retrying: "Retrying automatically.",
       logout: "Log out failed.",
       logoutPending: "You are logged out on this device. Server logout will finish automatically after the connection returns."
     }
@@ -3120,6 +3126,9 @@ export const jaJP = {
     errors: {
       session: "ログイン状態を取得できませんでした。",
       setupStatus: "インスタンス状態を取得できませんでした。",
+      timeout: "リクエストがタイムアウトしました。",
+      busy: "データベースが混み合っています。",
+      retrying: "自動で再試行しています。",
       logout: "ログアウトに失敗しました。",
       logoutPending: "このデバイスからログアウトしました。接続の復旧後、サーバー側のログアウトが自動的に完了します。"
     }

@@ -122,7 +122,10 @@ export class SqliteVecVectorStore implements VectorStore {
           Number(insertResult.lastInsertRowid),
           now
         );
-    })();
+    // Reserve before the mapping lookup. A concurrent reader action between
+    // lookup and first write would otherwise invalidate this WAL snapshot and
+    // retry the provider call. One vector only, never a network await.
+    }).immediate();
   }
 
   deleteArticleVector(articleId: string, embeddingIndexId: string): void {

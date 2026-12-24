@@ -549,7 +549,7 @@ export class SqliteArticleRepository implements ArticleRepository {
     limit?: number;
   }): ArticleEmbeddingCandidateRow[] {
     const limit = normalizeEmbeddingCandidateLimit(input.limit);
-    const params: unknown[] = [input.embeddingIndexId];
+    const params: unknown[] = [];
     // With a short IN list SQLite may prefer scanning every live article via
     // deleted_at. Unary + disqualifies that index without changing IS NULL.
     const articleFilter = input.articleIds?.length
@@ -559,7 +559,7 @@ export class SqliteArticleRepository implements ArticleRepository {
     if (input.articleIds && input.articleIds.length > 0) {
       params.push(...input.articleIds);
     }
-    params.push(limit);
+    params.push(input.embeddingIndexId, limit);
 
     return (
       this.db
@@ -574,18 +574,16 @@ export class SqliteArticleRepository implements ArticleRepository {
             from articles a
             ${input.articleIds?.length ? "cross join" : "join"} feeds f on f.id = a.feed_id
             left join article_contents ac on ac.article_id = a.id
-            left join article_embeddings ae
-              on ae.article_id = a.id
-             and ae.embedding_index_id = ?
             where ${articleFilter}
               and a.status != 'deleted'
               and f.deleted_at is null
               and f.enabled = 1
-              and ${EMBEDDING_ELIGIBLE_TEXT_PREDICATE}
-              and (
-                ae.article_id is null
-                or ae.content_hash != coalesce(a.content_hash, a.id || ':' || a.updated_at)
+              and not exists (
+                select 1 from article_embeddings ae indexed by idx_embedding_revision
+                where ae.article_id = a.id and ae.embedding_index_id = ?
+                  and ae.content_hash = coalesce(a.content_hash, a.id || ':' || a.updated_at)
               )
+              and ${EMBEDDING_ELIGIBLE_TEXT_PREDICATE}
             order by a.discovered_at desc, a.id
             limit ?
           `
@@ -676,7 +674,11 @@ export class SqliteArticleRepository implements ArticleRepository {
     let unreadCount: number | null = null;
     if (includeUnreadCount) {
       const startedAt = performance.now();
-      unreadCount = this.countForConditions([...baseConditions, unreadArticleCondition()], filterParams);
+      // Unseen means no state row. Without a state row neither saved view
+      // can match, and both exclusion timestamps are necessarily NULL.
+      unreadCount = input.view === "favorites" || input.view === "read_later"
+        ? 0
+        : this.countUnseen(input);
       timing.unreadCountMs = elapsedMs(startedAt);
     }
 
@@ -732,7 +734,7 @@ export class SqliteArticleRepository implements ArticleRepository {
           .prepare(
             `
               ${baseArticleReadSelect({ includeRank: needsRank })}
-              ${baseArticleReadFrom({ includeRank: needsRank })}
+              ${baseArticleReadFrom({ includeRank: needsRank, chronological: input.view === "latest" && !input.feedId && !input.folderId })}
               where ${pageConditions.join(" and ")}
               ${orderByForView(input.view, input.sort)}
               limit ?
@@ -808,12 +810,14 @@ export class SqliteArticleRepository implements ArticleRepository {
     input: CreateRecommendedArticleSessionInput
   ): RecommendedArticleSessionRow {
     const filters = recommendedSessionFilters(input);
+    input.markSessionStage?.("window");
     const latestRerankWindowId =
       input.rankContext === BASE_RANK_CONTEXT
         ? null
         : this.latestRerankWindowId(input.rankContext);
+    input.markSessionStage?.("candidates");
     const maxItems = Math.max(1, Math.min(Math.trunc(input.maxItems), 1_000));
-    const candidates = latestRerankWindowId
+    const selectCandidates = (windowId: string | null) => windowId
       ? (this.db
           .prepare(
             `
@@ -825,8 +829,8 @@ export class SqliteArticleRepository implements ArticleRepository {
                 0 as sortRankMissing,
                 coalesce(a.published_at, a.discovered_at) as sortPublishedAt,
                 ars.calculated_at as rankCalculatedAt
-              from article_rank_scores ars
-              join articles a on a.id = ars.article_id
+              from article_rank_scores ars indexed by idx_reader_window
+              cross join articles a on a.id = ars.article_id
               join feeds f on f.id = a.feed_id and f.deleted_at is null
               left join article_states s on s.article_id = a.id
               where ars.rank_context = ?
@@ -843,7 +847,7 @@ export class SqliteArticleRepository implements ArticleRepository {
           )
           .all(
             input.rankContext,
-            latestRerankWindowId,
+            windowId,
             ...filters.params,
             maxItems
           ) as RecommendedSessionCandidateRow[])
@@ -877,6 +881,8 @@ export class SqliteArticleRepository implements ArticleRepository {
             .all(input.rankContext, ...filters.params, maxItems) as RecommendedSessionCandidateRow[])
         : [];
 
+    let candidates = selectCandidates(latestRerankWindowId);
+    input.markSessionStage?.("prepare");
     const session: RecommendedArticleSessionRow = {
       id: input.id,
       rankContext: input.rankContext,
@@ -900,8 +906,24 @@ export class SqliteArticleRepository implements ArticleRepository {
         ) values (?, ?, ?, ?, ?)
       `
     );
+    input.markSessionStage?.("tx");
     this.db.transaction(() => {
+      input.markSessionStage?.("cleanup");
       this.db.prepare("delete from recommendation_sessions where expires_at <= ?").run(input.now);
+      input.markSessionStage?.("checkWindow");
+      // The worker may have committed while we waited for the first write.
+      // Only re-read on a real publication. Cleanup already owns the writer,
+      // so a third window cannot intervene before the session is frozen.
+      if (input.rankContext !== BASE_RANK_CONTEXT) {
+        const current = this.latestRerankWindowId(input.rankContext);
+        if (current !== latestRerankWindowId) {
+          input.markSessionStage?.("reselect");
+          candidates = selectCandidates(current);
+          session.rerankWindowId = current;
+          session.itemCount = candidates.length;
+        }
+      }
+      input.markSessionStage?.("header");
       insertSession.run(
         session.id,
         session.rankContext,
@@ -911,6 +933,7 @@ export class SqliteArticleRepository implements ArticleRepository {
         session.createdAt,
         session.expiresAt
       );
+      input.markSessionStage?.("items");
       candidates.forEach((candidate, position) => {
         insertItem.run(
           session.id,
@@ -920,7 +943,9 @@ export class SqliteArticleRepository implements ArticleRepository {
           candidate.rankCalculatedAt
         );
       });
+      input.markSessionStage?.("commit");
     })();
+    input.markSessionStage?.("committed");
     return session;
   }
 
@@ -951,7 +976,8 @@ export class SqliteArticleRepository implements ArticleRepository {
             count(*) as eligibleCount,
             coalesce(sum(case when session_items.position > ? then 1 else 0 end), 0) as remainingCount
           from recommendation_session_items session_items
-          join articles a on a.id = session_items.article_id
+          -- Count just this frozen window, never probe it once per archive row.
+          cross join articles a on a.id = session_items.article_id
           join feeds f on f.id = a.feed_id and f.deleted_at is null
           left join article_states s on s.article_id = a.id
           where session_items.session_id = ?
@@ -1644,18 +1670,97 @@ export class SqliteArticleRepository implements ArticleRepository {
     };
   }
 
-  private countForConditions(conditions: string[], params: unknown[]): number {
-    const row = this.db
-      .prepare(
-        `
-          select count(*) as count
-          ${baseArticleFilterFrom()}
-          where ${conditions.join(" and ")}
-        `
+  // Only on a private read transaction: the page, feed visibility and every
+  // half-open range must see exactly the same set of articles and states.
+  *globalUnreadBatches(): Generator<number> {
+    if (!this.db.readonly || !this.db.inTransaction) throw new Error("Expected a private read snapshot");
+    if (this.db.prepare("select 1 from articles where id is null limit 1").get()) {
+      yield this.countUnseen({}); // Legacy NULL IDs need anti-join semantics.
+      return;
+    }
+    // Skip the per-article feed lookup only after proving all referenced
+    // sources visible. Bound the number of index seeks. Disabled is visible;
+    // deleted, missing or too many sources use the original filter.
+    const visible = this.db.prepare(`
+      with recursive refs(id, n) as (
+        select min(feed_id), 1 from articles
+        union all
+        select (select min(feed_id) from articles where feed_id > refs.id), n + 1
+        from refs where id is not null and n < 2049
       )
-      .get(...params) as { count: number } | undefined;
+      select not exists (
+        select 1 from refs where id is not null and (n > 2048 or not exists (
+          select 1 from feeds f where f.id = refs.id and f.deleted_at is null
+        ))
+      )`).pluck().get();
+    // Use rowids as opaque handles, not sort keys. Keep the actual ID and
+    // its collation in SQLite, including empty strings and non-ASCII IDs.
+    const key = "(select id from articles where rowid = ?)";
+    let from = this.db.prepare("select rowid from articles order by id limit 1")
+      .safeIntegers().pluck().get() as bigint | undefined;
+    const next = this.db.prepare(`select rowid from articles where id >= ${key}
+      order by id limit 1 offset 4096`).safeIntegers().pluck();
+    const prepare = (last: boolean) => {
+      const range = (column: string) => `${column} >= ${key}` + (last ? "" : ` and ${column} < ${key}`);
+      return this.db.prepare(`
+        select count(*) from (
+          select a.id from articles a indexed by idx_reader_live_id
+          where +a.deleted_at is null and a.status != 'deleted' and ${range("a.id")}
+            ${visible ? "" : "and a.feed_id in (select id from feeds where deleted_at is null)"}
+          except select article_id from article_states where ${range("article_id")}
+          order by 1
+        )`).pluck();
+    };
+    const batch = prepare(false);
+    while (from !== undefined) {
+      const to = next.get(from) as bigint | undefined;
+      if (to === undefined) {
+        yield prepare(true).get(from, from) as number;
+        return;
+      }
+      yield batch.get(from, to, from, to) as number;
+      from = to;
+    }
+  }
 
-    return row?.count ?? 0;
+  private countUnseen(input: ArticleListInput): number {
+    // ORDER BY drives SQLite's merge EXCEPT, not a materialized set. Use
+    // only for whole-library counts; scoped queries can seek into a smaller
+    // index. Retain the anti-join for legacy NULL IDs (not equal in a JOIN).
+    if (!input.feedId && !input.folderId && typeof input.todayStartAt !== "number" &&
+        !this.db.prepare("select 1 from articles where id is null limit 1").get()) {
+      return this.db.prepare(`
+        select count(*) from (
+          select a.id from articles a indexed by idx_reader_live_id
+          where +a.deleted_at is null and a.status != 'deleted'
+            and a.feed_id in (select id from feeds where deleted_at is null)
+          except select article_id from article_states
+          order by 1
+        )
+      `).pluck().get() as number;
+    }
+    const params: unknown[] = [];
+    const clauses = ["a.deleted_at is null", "a.status != 'deleted'"];
+    if (input.feedId) {
+      clauses.push("a.feed_id = ?");
+      params.push(input.feedId);
+    }
+    if (typeof input.todayStartAt === "number" && typeof input.todayEndAt === "number") {
+      clauses.push("coalesce(a.published_at, a.discovered_at) >= ?",
+        "coalesce(a.published_at, a.discovered_at) < ?");
+      params.push(input.todayStartAt, input.todayEndAt);
+    }
+    if (input.folderId) params.push(input.folderId);
+    // Keep the original feed scope (including disabled feeds) and use a
+    // single snapshot. No TTL or count cache to invalidate across processes.
+    return this.db.prepare(`
+      select count(*) from articles a indexed by ${!input.feedId && !input.folderId && typeof input.todayStartAt === "number"
+        ? "idx_reader_time" : "idx_reader_feed_time"}
+      where ${clauses.join(" and ")}
+        and not exists (select 1 from article_states s where s.article_id = a.id)
+        and a.feed_id in (select id from feeds where deleted_at is null
+          ${input.folderId ? "and folder_id = ?" : ""})
+    `).pluck().get(...params) as number;
   }
 
   private countForSearchConditions(
@@ -1866,7 +1971,10 @@ export class SqliteArticleRepository implements ArticleRepository {
       const result = write();
       if (ids.size) {
         const keys = JSON.stringify([...ids]);
-        this.feedStatement("delete from article_fts where article_id in (select value from json_each(?))").run(keys);
+        // Same lookup as SqliteArticleFtsIndex.delete (migration 028).
+        this.feedStatement(`delete from article_fts where rowid in (
+          select id from article_fts_content where c0 in (select value from json_each(?))
+        )`).run(keys);
         this.feedStatement(`
           insert into article_fts (article_id, title, summary, content_text)
           select a.id, a.title, coalesce(a.summary, ''), coalesce(ac.content_text, '')
@@ -2224,10 +2332,10 @@ function baseArticleReadSelect(
   `;
 }
 
-function baseArticleReadFrom(options: { includeRank?: boolean } = {}): string {
+function baseArticleReadFrom(options: { includeRank?: boolean; chronological?: boolean } = {}): string {
   const includeRank = options.includeRank ?? true;
   return `
-    from articles a
+    from articles a ${options.chronological ? "indexed by idx_reader_time" : ""}
     join feeds f on f.id = a.feed_id and f.deleted_at is null
     left join article_states s on s.article_id = a.id
     ${

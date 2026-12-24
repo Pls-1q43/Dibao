@@ -54,6 +54,16 @@ export class SqliteJobRepository implements JobRepository {
     return this.findById(id);
   }
 
+  mergeVectorRank(id: string, priority: number, due: number, now: number): JobRow | null {
+    // A successful write can advance a quiet-window deferral, never a failed
+    // attempt. Keep the original age and let the runner recheck activity.
+    this.db.prepare(`update jobs set priority = ?, run_after = min(run_after, ?), updated_at = ?
+      where id = ? and type = 'ranking_recalculate' and status = 'queued' and attempts = 0
+        and (error is null or error = 'Deferred ranking_recalculate for foreground activity')
+        and priority < ?`).run(priority, due, now, id, priority);
+    return this.findById(id);
+  }
+
   nextReaderJobAt(): number | undefined {
     return this.db.prepare(`select run_after from jobs
       where status = 'queued' and attempts < max_attempts
@@ -127,16 +137,20 @@ export class SqliteJobRepository implements JobRepository {
   }
 
   claimNextDue(now: number, type?: JobType): JobRow | null {
+    const due = `status = 'queued' and run_after <= ? and attempts < max_attempts
+      ${type === undefined ? "" : "and type = ?"}`;
+    const params = type === undefined ? [now] : [now, type];
+    // Idle polls must not reserve the WAL writer. A positive probe is only a
+    // hint: select the actual winner afresh under the lock, so a concurrent
+    // HTTP commit cannot invalidate the snapshot between SELECT and UPDATE.
+    if (!this.db.prepare(`select 1 from jobs where ${due} limit 1`).get(...params)) return null;
     return this.db.transaction(() => {
       const candidate = this.db
         .prepare(
           `
             select id
             from jobs
-            where status = 'queued'
-              and run_after <= ?
-              and attempts < max_attempts
-              ${type === undefined ? "" : "and type = ?"}
+            where ${due}
             -- A quiet-window deferral changes eligibility, not the original
             -- place of an unattempted vector batch. Keep retry backoff intact.
             order by ${type === undefined ? "priority desc, " : ""}
@@ -145,7 +159,7 @@ export class SqliteJobRepository implements JobRepository {
             limit 1
           `
         )
-        .get(...(type === undefined ? [now] : [now, type])) as { id: string } | undefined;
+        .get(...params) as { id: string } | undefined;
 
       if (!candidate) {
         return null;
@@ -169,7 +183,7 @@ export class SqliteJobRepository implements JobRepository {
         .run(now, now, candidate.id);
 
       return this.findById(candidate.id);
-    })();
+    }).immediate();
   }
 
   enqueue(input: EnqueueJobInput): JobRow {

@@ -344,8 +344,8 @@ export class SqliteRankingRepository implements RankingRepository {
     const orderedPage = articleIds === undefined && limit !== null;
     // The shipped articles schema has a text PRIMARY KEY(id). Keep that order
     // and make articles the outer loop so LIMIT stops after enough eligible rows.
-    const articleIndex = orderedPage ? "indexed by sqlite_autoindex_articles_1" : "";
-    const feedJoin = orderedPage ? "cross join" : "join";
+    const articleIndex = orderedPage || articleIds ? "indexed by sqlite_autoindex_articles_1" : "";
+    const feedJoin = orderedPage || articleIds ? "cross join" : "join";
     const filterParams: unknown[] = [];
     if (articleIds) {
       filterParams.push(...articleIds);

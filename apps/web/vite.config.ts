@@ -141,7 +141,16 @@ export default defineConfig({
     })
   },
   build: {
-    sourcemap: sentrySourceMapsEnabled
+    sourcemap: sentrySourceMapsEnabled,
+    // Co-locate the existing eager reader dependencies rather than opening a
+    // separate HTTP/1 socket for every shared module. Keep lazy routes lazy.
+    rolldownOptions: {
+      output: {
+        codeSplitting: {
+          groups: [{ name: "reader", test: /[\\/]src[\\/]main\.tsx$/, includeDependenciesRecursively: true }]
+        }
+      }
+    }
   },
   plugins: [
     react(),

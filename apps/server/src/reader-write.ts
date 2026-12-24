@@ -14,6 +14,21 @@ export class ReaderWrite {
     if (path) this.priority = new ReaderPriority(path);
   }
 
+  // A new recommendation session will write even if the page has no items.
+  // Signal the worker while selecting candidates, before SQLite starts waiting.
+  // Never replay this callback or hold the hint past the synchronous commit.
+  createSession<T>(create: () => T): T {
+    this.priority?.enter();
+    try { return create(); } finally { this.priority?.leave(); }
+  }
+
+  // A synchronous scan can consume all remaining retry turns of an action
+  // already waiting on the worker. Capture only current writes, not future
+  // actions. Their own callers still receive the original result or error.
+  async beforeScan(): Promise<void> {
+    if (this.pending.size) await Promise.allSettled(this.pending.values());
+  }
+
   run<T>(id: string, reserveWriter: boolean, record: () => T): T | Promise<T> {
     const prior = this.pending.get(id);
     if (!prior && !reserveWriter) return record();

@@ -1,6 +1,36 @@
 import { describe, expect, it } from "vitest";
 import { ApiRequestError, createDibaoApi, userMessageForError } from "./api.js";
 import { dictionaries } from "./i18n.js";
+import { startupRequests } from "./startupTiming.js";
+
+describe("startup requests", () => {
+  it("preserves a received 525 even if the gateway never finishes its page", async () => {
+    let cancelled = false;
+    const api = createDibaoApi(async () => new Response(new ReadableStream({
+      cancel() { cancelled = true; }
+    }), { status: 525 }));
+    const gate = startupRequests(5000);
+    await expect(gate.run("status", signal => api.getSetupStatus(signal, true)))
+      .rejects.toMatchObject({ status: 525, hasUserMessage: false });
+    expect(cancelled).toBe(true);
+  });
+
+  it("does not signal a session challenge from an obsolete response body", async () => {
+    let challenges = 0;
+    const gate = startupRequests(5000);
+    const api = createDibaoApi(async () => {
+      const response = new Response(null, { status: 401 });
+      response.text = async () => {
+        gate.cancel();
+        return JSON.stringify({ error: { code: "UNAUTHORIZED", message: "expired" } });
+      };
+      return response;
+    }, () => challenges++);
+    await expect(gate.run("status", signal => api.getSetupStatus(signal, true)))
+      .rejects.toMatchObject({ name: "AbortError" });
+    expect(challenges).toBe(0);
+  });
+});
 
 describe("web API client", () => {
   it("sends the selected first-run locale with credentials and persists the feed skip decision", async () => {

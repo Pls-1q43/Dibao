@@ -1,3 +1,4 @@
+import { installArticleListTiming } from "./article-list-timing.js";
 import { randomBytes, timingSafeEqual } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, statSync } from "node:fs";
 import { basename, dirname, extname, isAbsolute, resolve, sep } from "node:path";
@@ -138,7 +139,7 @@ import {
   writeForegroundActivitySignal
 } from "./foreground-activity.js";
 import { FullContentExtractionService } from "./full-content-extraction-service.js";
-import { readerMarker } from "./reader-priority.js";
+import { navigationHint, navigationRemaining, readerMarker } from "./reader-priority.js";
 import type { HostnameResolver } from "./controlled-fetch.js";
 import {
   InterestClusterLabelService,
@@ -194,6 +195,8 @@ import { ProfileRebuildService } from "./profile-rebuild-service.js";
 import {
   RankingRecalculateJobService,
   RANKING_RECALCULATE_JOB_TYPE,
+  VECTOR_RANK_DEFER_MS,
+  VECTOR_RANK_PRIORITY,
   RANKING_RECALCULATE_REFRESH_DELAY_MS
 } from "./ranking-job-service.js";
 import {
@@ -603,6 +606,7 @@ export function buildServer(options: BuildServerOptions = {}) {
   const app = Fastify({
     logger: options.logger ?? true
   });
+  const markList = installArticleListTiming(app);
   const desktopRuntimeToken = options.desktopRuntimeToken ?? process.env.DIBAO_DESKTOP_RUNTIME_TOKEN;
   if (desktopRuntimeToken) {
     app.addHook("onRequest", async (request, reply) => {
@@ -814,6 +818,7 @@ export function buildServer(options: BuildServerOptions = {}) {
   const rankingJobService = new RankingRecalculateJobService({
     jobs,
     ranking: rankingService,
+    mergeVectorRank: options.dedicatedBackgroundWorker ? jobs.mergeVectorRank.bind(jobs) : undefined,
     now: options.now
   });
   const behaviorProjectionJobService = new BehaviorProjectionJobService({
@@ -935,7 +940,16 @@ export function buildServer(options: BuildServerOptions = {}) {
   });
   const feedWriterMarker = options.dedicatedBackgroundWorker
     ? readerMarker(process.env.DIBAO_READER_WRITER_SCOPE) : undefined;
+  const entryMarker = !backgroundJobs && readerMarker(process.env.DIBAO_READER_WRITER_SCOPE);
+  if (entryMarker) {
+    const notify = navigationHint(entryMarker);
+    app.addHook("onRequest", async (request) => {
+      if (request.method === "GET" && request.headers["sec-fetch-dest"] === "document" &&
+          request.routeOptions.url === "/*") notify();
+    });
+  }
   const feedRefreshService = new FeedRefreshService({
+    navigationRemaining: feedWriterMarker ? () => navigationRemaining(feedWriterMarker) : undefined,
     readerWaiting: feedWriterMarker ? () => {
       try {
         const marker = statSync(feedWriterMarker, { throwIfNoEntry: false });
@@ -1243,7 +1257,8 @@ export function buildServer(options: BuildServerOptions = {}) {
       const deadline = options.dedicatedBackgroundWorker &&
         (job.type === RANKING_RECALCULATE_JOB_TYPE || job.type === "feed_refresh" ||
           job.type === BEHAVIOR_EVENT_PROJECT_JOB_TYPE || job.type === "embedding_generate")
-        ? job.createdAt + MAX_READER_PIPELINE_FOREGROUND_DEFER_MS
+        ? job.createdAt + (job.type === RANKING_RECALCULATE_JOB_TYPE && job.priority === VECTOR_RANK_PRIORITY
+          ? VECTOR_RANK_DEFER_MS : MAX_READER_PIPELINE_FOREGROUND_DEFER_MS)
         : Number.POSITIVE_INFINITY;
       if (now >= deadline) {
         return { run: true };
@@ -1449,14 +1464,18 @@ export function buildServer(options: BuildServerOptions = {}) {
   // detail or action can reach the same auth and upgrade gates between scans.
   const readerScans = new Set([
     "/api/articles", "/api/recommendation/status", "/api/recommendation/exposures",
+    "/api/feeds", "/api/feed-folders", "/api/plugins",
     "/api/recommendation/inventory", "/api/recommendation/inventory/events"
   ]);
   let nextScan = Promise.resolve();
   app.addHook("preHandler", async (request, reply) => {
+    markList(request, "pre");
     const pathname = parseRequestPathname(request.url);
     const apiRequest = isApiPath(pathname) || isApiRoutePath(request.routeOptions.url);
+    markList(request, "signal");
     recordForegroundApiActivity(request, pathname);
 
+    markList(request, "sigEnd");
     if (apiRequest) {
       reply.header("Cache-Control", "no-store");
       if (isUnsafeMethod(request.method) && !isTrustedBrowserWriteRequest(request)) {
@@ -1477,10 +1496,15 @@ export function buildServer(options: BuildServerOptions = {}) {
       return;
     }
 
+    markList(request, "queue");
     if (readerScans.has(request.routeOptions.url ?? "")) {
-      nextScan = nextScan.then(() => yieldReader());
+      nextScan = nextScan.then(async () => {
+        await yieldReader();
+        await readerWrite.beforeScan();
+      });
       await nextScan;
     }
+    markList(request, "auth");
     const token = readSessionCookie(request.headers.cookie);
     if (!authService.authenticate(token)) {
       return sendApiError(reply, 401, "UNAUTHORIZED", "Authentication required");
@@ -1488,9 +1512,11 @@ export function buildServer(options: BuildServerOptions = {}) {
 
     // Setup reports the live upgrade state itself. Never share a scan across
     // requests: the worker can change the index or the contract at any time.
+    markList(request, "gates");
     if (isUpgradeAllowedRoute(request.method, request.routeOptions.url)) return;
     const core = coreDatabaseMigrationService.getStatus();
     const status = core.blocking ? core : derivedDataUpgradeService.getStatus();
+    markList(request, "gateEnd");
     if (status.blocking) {
       const isCoreMigrationBlocking = core.blocking;
       return sendApiError(
@@ -1572,7 +1598,7 @@ export function buildServer(options: BuildServerOptions = {}) {
       reader.exec("BEGIN");
       const source = new SqliteArticleRepository(reader);
       const counter = source.createRecommendedInventoryCounter(query);
-      await scanArticleRows(reader, counter, signal);
+      await scanArticleRows(reader, counter, readerWrite, signal);
       return response(counter.result(), source, new SqliteJobRepository(reader));
     } finally {
       reader.close();
@@ -1581,22 +1607,28 @@ export function buildServer(options: BuildServerOptions = {}) {
 
   function resolveRecommendationSession(
     input: ArticleListInput,
-    scopeKey: string
+    scopeKey: string,
+    mark: (stage: string) => void
   ): { sessionId: string; resetCursor: boolean } {
     const now = options.now?.() ?? Date.now();
+    mark("context2");
     const activeRankContext = rankingService.getActiveRankContext();
+    mark("resolveId");
     const requestedSessionId =
       input.recommendationSessionId ??
       (input.cursor?.type === "recommended_session" ? input.cursor.sessionId : undefined);
     if (requestedSessionId) {
+      mark("find");
       const existing = articles.findRecommendedSession(requestedSessionId, now);
       if (existing?.scopeKey === scopeKey) {
+        mark("inventory");
         const sessionInventory = articles.getRecommendedSessionInventory({
           sessionId: existing.id,
           afterPosition: -1,
           filters: input,
           now
         });
+        mark("eligible");
         if ((sessionInventory?.eligibleCount ?? 0) > 0) {
           return { sessionId: existing.id, resetCursor: false };
         }
@@ -1620,8 +1652,10 @@ export function buildServer(options: BuildServerOptions = {}) {
       }
     }
 
-    const created = articles.createRecommendedSession({
+    mark("create");
+    const created = readerWrite.createSession(() => articles.createRecommendedSession({
       ...input,
+      markSessionStage: mark,
       id: `rec_session_${randomBytes(10).toString("hex")}`,
       rankContext: activeRankContext,
       scopeKey,
@@ -1630,7 +1664,8 @@ export function buildServer(options: BuildServerOptions = {}) {
       expiresAt: now + RECOMMENDATION_SESSION_TTL_MS,
       cursor: undefined,
       recommendationSessionId: undefined
-    });
+    }));
+    mark("created");
     return { sessionId: created.id, resetCursor: true };
   }
 
@@ -2471,9 +2506,23 @@ export function buildServer(options: BuildServerOptions = {}) {
         );
       }
 
-      const snapshot = includeClusterItems === false && canReadInSlices(db)
-        ? await readCoverageSnapshot(db.name)
-        : undefined;
+      // A dismissed reader should not finish scanning the entire archive in
+      // the background. As with inventory, discard only an abandoned read.
+      let snapshot;
+      if (includeClusterItems === false && canReadInSlices(db)) {
+        if (reply.raw.destroyed) return;
+        const controller = new AbortController();
+        const stop = () => controller.abort();
+        reply.raw.once("close", stop);
+        try {
+          snapshot = await readCoverageSnapshot(db.name, readerWrite, controller.signal);
+        } catch (error) {
+          if (controller.signal.aborted && error === controller.signal.reason) return;
+          throw error;
+        } finally {
+          reply.raw.off("close", stop);
+        }
+      }
       return {
         data: getRecommendationStatus({
           snapshot,
@@ -3057,6 +3106,7 @@ export function buildServer(options: BuildServerOptions = {}) {
       for (const batch of new SqliteFeedRepository(snapshot).readerBatches(input)) {
         data.push(...batch.map(mapFeed));
         await yieldReader();
+        await readerWrite.beforeScan();
         if (reply.raw.destroyed) return;
       }
       return { data };
@@ -3217,12 +3267,54 @@ export function buildServer(options: BuildServerOptions = {}) {
     reply.type("application/xml; charset=utf-8").send(opmlService.exportOpml())
   );
 
+  // A late count can otherwise keep the next HTTP request outside Fastify
+  // for the entire scan. Resolve/create the session first, then pin a private
+  // WAL snapshot before yielding. No write transaction crosses a turn.
+  async function listWithGlobalCount(input: ArticleListInput, reply: FastifyReply) {
+    const snapshot = openReadSnapshot(db.name);
+    try {
+      snapshot.exec("BEGIN");
+      const source = new SqliteArticleRepository(snapshot);
+      const result = source.list({ ...input, includeUnreadCount: false });
+      let unreadCount = 0;
+      let scanMs = 0;
+      let tick = performance.now();
+      for (const count of source.globalUnreadBatches()) {
+        unreadCount += count;
+        scanMs += performance.now() - tick;
+        await yieldReader();
+        await readerWrite.beforeScan();
+        if (reply.raw.destroyed) {
+          // This count has no response; do not silently lose the work already done.
+          app.log.info({
+            route: "/api/articles", requestId: reply.request.id, aborted: true,
+            view: input.view ?? "latest", limit: input.limit, includeUnreadCount: true,
+            unreadCountMs: roundDuration(scanMs), dbTotalMs: roundDuration((result.timing?.totalMs ?? 0) + scanMs)
+          }, "performance.article_list_closed");
+          return;
+        }
+        tick = performance.now();
+      }
+      if (result.timing) {
+        result.timing.unreadCountMs = scanMs;
+        result.timing.totalMs += scanMs;
+      }
+      return { ...result, unreadCount };
+    } finally {
+      snapshot.close();
+    }
+  }
+
   app.get<{ Querystring: ArticleQuery }>("/api/articles", async (request, reply) => {
+    const mark = (stage: string) => markList(request, stage);
+    mark("handler");
+    if (reply.raw.destroyed) return;
     const parsed = parseArticleQuery(request.query, options.now);
     if (!parsed.ok) {
       return sendApiError(reply, 400, "VALIDATION_ERROR", parsed.message, parsed.details);
     }
 
+    mark("route");
     const startedAt = performance.now();
     const activeRankContext = rankingService.getActiveRankContext();
     const listInput: ArticleListInput = {
@@ -3230,9 +3322,11 @@ export function buildServer(options: BuildServerOptions = {}) {
       rankContext: activeRankContext
     };
     if ((parsed.input.view ?? "latest") === "recommended") {
+      mark("resolve");
       const resolvedSession = resolveRecommendationSession(
         parsed.input,
-        recommendationSessionScopeKey(request.query)
+        recommendationSessionScopeKey(request.query),
+        mark
       );
       listInput.recommendationSessionId = resolvedSession.sessionId;
       if (resolvedSession.resetCursor) {
@@ -3240,22 +3334,31 @@ export function buildServer(options: BuildServerOptions = {}) {
         listInput.offset = undefined;
       }
     }
-    const result = articles.list(listInput);
+    mark("list");
+    const countLibrary = (listInput.includeUnreadCount ?? true) && !listInput.feedId && !listInput.folderId &&
+      listInput.todayStartAt === undefined && listInput.view !== "favorites" && listInput.view !== "read_later";
+    const result = countLibrary && canReadInSlices(db)
+      ? await listWithGlobalCount(listInput, reply)
+      : articles.list(listInput);
+    if (!result) return;
+    mark("map");
     const responseMapStartedAt = performance.now();
     const data = result.items.map(mapArticleListItem);
     const responseMapMs = performance.now() - responseMapStartedAt;
     const durationMs = performance.now() - startedAt;
+    mark("routeEnd");
     app.log.info(
       {
         route: "/api/articles",
+        requestId: request.id,
         view: parsed.input.view ?? "latest",
         sort: parsed.input.sort ?? null,
         limit: parsed.input.limit ?? null,
         offset: parsed.input.offset ?? 0,
         cursorType: parsed.input.cursor?.type ?? null,
-        recommendationSessionId: result.recommendationSession?.id ?? null,
+        hasSession: Boolean(result.recommendationSession),
         recommendationSessionPosition: result.recommendationSession?.consumedThrough ?? null,
-        rerankWindowId: result.recommendationSession?.rerankWindowId ?? null,
+        hasWindow: Boolean(result.recommendationSession?.rerankWindowId),
         includeUnreadCount: parsed.input.includeUnreadCount ?? true,
         itemCount: result.items.length,
         hasMore: result.nextOffset !== null,
@@ -5785,7 +5888,7 @@ function coverageCounter(db: DibaoDatabase, indexId: string) {
           sum(case when ae.article_id is not null and ae.content_hash != ear.contentHash then 1 else 0 end) as staleEmbeddingCount,
           sum(case when ae.article_id is not null and ae.content_hash = ear.contentHash then 1 else 0 end) as coveredArticleCount
         from eligible_article_rows ear
-        left join article_embeddings ae
+        left join article_embeddings ae indexed by idx_embedding_revision
           on ae.article_id = ear.articleId
          and ae.embedding_index_id = ?
   `);
@@ -5860,12 +5963,15 @@ function canReadInSlices(db: DibaoDatabase): boolean {
 async function scanArticleRows(
   reader: DibaoDatabase,
   counter: { add(from: bigint, to: bigint): void },
+  readerWrite: ReaderWrite,
   signal?: AbortSignal
 ): Promise<void> {
   const boundary = reader.prepare("select rowid from articles where rowid >= ? order by rowid limit 1 offset 511")
     .safeIntegers().pluck();
   let from = firstRow;
   for (;;) {
+    // Admission at request start is not enough: actions can arrive between slices.
+    await readerWrite.beforeScan();
     signal?.throwIfAborted();
     const to = (boundary.get(from) as bigint | undefined) ?? lastRow;
     counter.add(from, to);
@@ -5875,7 +5981,7 @@ async function scanArticleRows(
   }
 }
 
-async function readCoverageSnapshot(path: string) {
+async function readCoverageSnapshot(path: string, readerWrite: ReaderWrite, signal: AbortSignal) {
   const reader = openReadSnapshot(path);
   try {
     reader.exec("BEGIN");
@@ -5884,7 +5990,7 @@ async function readCoverageSnapshot(path: string) {
     const index = provider && repository.findActiveIndexForProvider(provider.id);
     if (!index) return undefined;
     const counter = coverageCounter(reader, index.id);
-    await scanArticleRows(reader, counter);
+    await scanArticleRows(reader, counter, readerWrite, signal);
     return { indexId: index.id, coverage: counter.result() };
   } finally {
     reader.close(); // also ends the private read transaction on failure

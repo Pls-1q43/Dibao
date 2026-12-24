@@ -1,5 +1,6 @@
 import type { ChangeEvent, CSSProperties, FormEvent, MouseEvent, RefObject } from "react";
-import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useEffectEvent, useMemo, useRef, useState } from "react";
+import { startupMark, startupRequests } from "./startupTiming.js";
 import { dibaoVersion } from "@dibao/shared";
 import { isDesktopRuntime, isLocalServiceOffline } from "./desktop.js";
 import {
@@ -100,6 +101,7 @@ import {
   clearPendingServerLogout,
   getOfflineArticleDetail,
   getOfflineCacheSummary,
+  readOfflineCacheCounts,
   hasPendingServerLogout,
   isOfflineScopeRevoked,
   isOfflineScopeRevokedInStorage,
@@ -110,6 +112,7 @@ import {
   offlineModePromptReasonForError,
   offlineScopeKey,
   queueOfflineArticleAction,
+  readOfflineAvailableCount,
   readOfflineBootstrap,
   readOfflineProfile,
   refreshOfflineSnapshot,
@@ -203,6 +206,28 @@ const RECOMMENDATION_SESSION_STORAGE_PREFIX = "dibao:recommendation-session:v1:"
 const SIDEBAR_COLLAPSED_STORAGE_KEY = "dibao:sidebar-collapsed:v1";
 const AUTH_GATE_RETRY_DELAYS_MS = [500, 1500, 3000, 5000, 10_000, 30_000] as const;
 const AUTH_GATE_ERROR_VISIBLE_AFTER_ATTEMPT = 1;
+
+function startupError(error: unknown, attempt: number, stage: "session" | "setupStatus", t: Dictionary) {
+  const timeout = isAbortError(error);
+  if (attempt < AUTH_GATE_ERROR_VISIBLE_AFTER_ATTEMPT && !timeout &&
+      !(error instanceof ApiRequestError && error.status === 525)) return null;
+  const reason = timeout ? t.auth.errors.timeout
+    : error instanceof ApiRequestError && error.code === "DATABASE_BUSY" ? t.auth.errors.busy
+    : userMessageForError(error, t.errors.api);
+  return `${t.auth.errors[stage]} ${reason} ${t.auth.errors.retrying}`;
+}
+
+// A 429, for example, must not consume the opportunity to offer a cache on a later 525.
+function firstOfflineOffer(offer: (reason: OfflineModePromptReason) => Promise<boolean>) {
+  let checked = false;
+  return (error: unknown) => {
+    if (checked) return;
+    const reason = offlineModePromptReasonForError(error);
+    if (!reason) return;
+    checked = true;
+    void offer(reason);
+  };
+}
 
 function readSidebarCollapsed(): boolean {
   try {
@@ -559,6 +584,7 @@ export function App() {
     useState<OfflineConnectionMode>("online");
   const [offlineModePrompt, setOfflineModePrompt] = useState<{
     reason: OfflineModePromptReason;
+    scopeKey: string;
     availableCount: number;
   } | null>(null);
   const [isEnteringOfflineMode, setIsEnteringOfflineMode] = useState(false);
@@ -999,6 +1025,19 @@ export function App() {
     [setLocale]
   );
 
+  const publishStartupCounts = useCallback((counts: Awaited<ReturnType<typeof readOfflineCacheCounts>>) => {
+    const version = authSessionVersion.current;
+    const offline = manualOfflineMode.current;
+    setOfflineSummary(counts.summary);
+    startupMark("meter");
+    void counts.measure().then(measured => {
+      startupMark("meter", "end");
+      if (version !== authSessionVersion.current || offline !== manualOfflineMode.current) return;
+      // Never replace a newer refresh, account, pending action or source switch.
+      setOfflineSummary(current => current === counts.summary ? measured : current);
+    }).catch(() => startupMark("meter", "failed"));
+  }, []);
+
   const applyOfflineBootstrap = useCallback(async (
     bootstrap: Awaited<ReturnType<typeof readOfflineBootstrap>>,
     mode: "offline" | "server-unavailable",
@@ -1007,10 +1046,15 @@ export function App() {
     if (!bootstrap) return false;
     const { profile, snapshot } = bootstrap;
     const sessionVersion = authSessionVersion.current;
-    const summary = await getOfflineCacheSummary(profile.scopeKey);
+    startupMark("counts");
+    const counts = await readOfflineCacheCounts(profile.scopeKey);
+    startupMark("counts", "end");
+    startupMark("revocation");
     if (await isOfflineScopeRevoked(profile.scopeKey) || sessionVersion !== authSessionVersion.current) {
+      startupMark("revocation", "failed");
       return false;
     }
+    startupMark("revocation", "end");
     setOfflineScope(profile.scopeKey);
     setOfflineProfile(profile);
     setAuthUsername(profile.username);
@@ -1026,7 +1070,7 @@ export function App() {
     setOfflineModePrompt(null);
     setIsUsingOfflineData(true);
     setOfflineConnectionMode(snapshot ? mode : "empty");
-    setOfflineSummary(summary);
+    publishStartupCounts(counts);
     setAppStage({ type: "reader" });
     const shouldOpenRecommended = (options.coldStart && appPageRef.current.type !== "settings") ||
       !["reader", "settings"].includes(appPageRef.current.type);
@@ -1043,7 +1087,7 @@ export function App() {
       );
     }
     return true;
-  }, [applySettings]);
+  }, [applySettings, publishStartupCounts]);
 
   const markServerAvailable = useCallback(() => {
     setIsOffline(false);
@@ -1052,7 +1096,8 @@ export function App() {
   }, []);
 
   const offerOfflineMode = useCallback(async (
-    reason: OfflineModePromptReason
+    reason: OfflineModePromptReason,
+    known?: { scopeKey: string; snapshotId: string | null; generatedAt: number | null; availableCount: number }
   ): Promise<boolean> => {
     if (
       isDesktopRuntime() ||
@@ -1063,15 +1108,19 @@ export function App() {
     ) {
       return false;
     }
-    const requestId = offlinePromptRequestId.current + 1;
-    offlinePromptRequestId.current = requestId;
+    const requestId = ++offlinePromptRequestId.current;
+    const sessionVersion = authSessionVersion.current;
     try {
-      const bootstrap = await readOfflineBootstrap();
+      const bootstrap = await readOfflineBootstrap(known?.scopeKey);
       if (!bootstrap?.snapshot || requestId !== offlinePromptRequestId.current) return false;
-      const summary = await getOfflineCacheSummary(bootstrap.profile.scopeKey);
-      if (summary.availableCount <= 0 || requestId !== offlinePromptRequestId.current) return false;
-      setOfflineSummary(summary);
-      setOfflineModePrompt({ reason, availableCount: summary.availableCount });
+      const { profile: { scopeKey }, snapshot } = bootstrap;
+      if (snapshot.scopeKey !== scopeKey || snapshot.status !== "active") return false;
+      // Never publish an offer's stale queue or replace a newer cache summary.
+      const availableCount = known?.snapshotId === snapshot.id && known.generatedAt === snapshot.generatedAt
+        ? known.availableCount : await readOfflineAvailableCount(snapshot);
+      if (!availableCount || await isOfflineScopeRevoked(scopeKey) || requestId !== offlinePromptRequestId.current ||
+          sessionVersion !== authSessionVersion.current || manualOfflineMode.current) return false;
+      setOfflineModePrompt({ reason, scopeKey, availableCount });
       return true;
     } catch {
       return false;
@@ -1103,11 +1152,15 @@ export function App() {
     if ((!offlineModePrompt && !resumeScope) || isEnteringOfflineMode || isAuthSubmitting) return;
     const reason = offlineModePrompt?.reason;
     setIsEnteringOfflineMode(true);
-    offlinePromptRequestId.current += 1;
+    const requestId = ++offlinePromptRequestId.current;
     try {
-      const bootstrap = await readOfflineBootstrap();
-      if (!bootstrap?.snapshot || (resumeScope && (resumeScope !== bootstrap.profile.scopeKey ||
-          resumeScope !== offlineReauthenticationScope.current))) return;
+      const expectedScope = resumeScope ?? offlineModePrompt?.scopeKey;
+      const bootstrap = await readOfflineBootstrap(expectedScope);
+      if (requestId !== offlinePromptRequestId.current || resumeScope !== offlineReauthenticationScope.current) return;
+      if (!bootstrap?.snapshot || bootstrap.profile.scopeKey !== expectedScope) {
+        setOfflineModePrompt(null);
+        return;
+      }
       manualOfflineMode.current = true;
       const activated = await applyOfflineBootstrap(bootstrap, reason === "server-unavailable"
         ? "server-unavailable"
@@ -1145,22 +1198,30 @@ export function App() {
   }, [offlineModePrompt]);
 
   const handleRetryAuthGate = useCallback(() => {
+    startupMark("manual");
+    offlinePromptRequestId.current += 1;
     setAuthError(null);
     setAppStage({ type: "auth-loading" });
     setAuthGateRetryToken((value) => value + 1);
   }, []);
 
   useEffect(() => {
+    if (appStage.type !== "auth-loading" || isEnteringOfflineMode) return;
     let cancelled = false;
+    const gate = startupRequests(AUTH_GATE_REQUEST_TIMEOUT_MS);
     const sessionVersion = authSessionVersion.current;
 
+    const offerOnError = firstOfflineOffer(offerOfflineMode);
     async function loadAuthSession() {
       // Switching data sources changes the offline prompt callbacks. Do not
       // bootstrap a second session over an already verified reconnect.
-      if (appStage.type !== "auth-loading" || authSessionInvalidated.current ||
+      if (authSessionInvalidated.current ||
           manualOfflineMode.current || offlineReauthenticationScope.current) return;
       try {
+        startupMark("bootstrap");
         const bootstrap = isDesktopRuntime() ? null : await readOfflineBootstrap();
+        startupMark("bootstrap", "end");
+        if (cancelled || sessionVersion !== authSessionVersion.current) return;
         if (!isDesktopRuntime() && bootstrap?.snapshot && isOfflineModeActive(bootstrap.profile.scopeKey)) {
           manualOfflineMode.current = true;
           if (await applyOfflineBootstrap(bootstrap, "offline", { coldStart: true })) return;
@@ -1168,6 +1229,7 @@ export function App() {
           setOfflineModeActive(null);
         }
       } catch {
+        if (cancelled || sessionVersion !== authSessionVersion.current) return;
         manualOfflineMode.current = false;
         setOfflineModeActive(null);
       }
@@ -1178,34 +1240,47 @@ export function App() {
       for (let attempt = 0; !cancelled; attempt += 1) {
         try {
           if (await hasPendingServerLogout()) {
-            await withRequestTimeout(AUTH_GATE_REQUEST_TIMEOUT_MS, (signal) =>
-              dibaoApi.logout(signal)
-            );
+            if (cancelled || sessionVersion !== authSessionVersion.current || manualOfflineMode.current) return;
+            await gate.run("logout", signal => dibaoApi.logout(signal));
+            if (cancelled || sessionVersion !== authSessionVersion.current) return;
             await clearPendingServerLogout();
           }
-          const session = await withRequestTimeout(AUTH_GATE_REQUEST_TIMEOUT_MS, (signal) =>
+          if (cancelled || sessionVersion !== authSessionVersion.current || manualOfflineMode.current) return;
+          const session = await gate.run("session", (signal) =>
             dibaoApi.getAuthSession(signal)
           );
           if (cancelled || sessionVersion !== authSessionVersion.current) return;
+          startupMark("revocation");
           if (!isDesktopRuntime() && session.authenticated && session.username &&
               await isOfflineScopeRevoked(offlineScopeKey(session.username))) {
+            startupMark("revocation", "failed");
             if (!cancelled && sessionVersion === authSessionVersion.current) invalidateOfflineSession();
             return;
           }
           if (cancelled || sessionVersion !== authSessionVersion.current) return;
           if (!cancelled && !manualOfflineMode.current) {
             manualOfflineMode.current = false;
-            markServerAvailable();
+            offlinePromptRequestId.current += 1;
             const nextStage = stageForAuthSession(session);
+            // A successful session check is not full recovery: respect “keep waiting” through setup.
+            if (nextStage.type === "setup-status-loading") {
+              setIsOffline(false);
+              setOfflineModePrompt(null);
+            } else markServerAvailable();
+            setAuthError(null);
+            startupMark("revocation", "end");
             setAuthUsername(session.authenticated ? session.username : null);
             if (!isDesktopRuntime() && session.authenticated && session.username) {
               try {
-                const profile = await rememberAuthenticatedOfflineSession(session.username);
-                const summary = await getOfflineCacheSummary(profile.scopeKey);
-                if (cancelled || sessionVersion !== authSessionVersion.current) return;
+                const profile = await rememberAuthenticatedOfflineSession(session.username, false,
+                  () => !cancelled && sessionVersion === authSessionVersion.current && !manualOfflineMode.current);
+                startupMark("counts");
+                const counts = await readOfflineCacheCounts(profile.scopeKey);
+                startupMark("counts", "end");
+                if (cancelled || sessionVersion !== authSessionVersion.current || manualOfflineMode.current) return;
                 setOfflineScope(profile.scopeKey);
                 setOfflineProfile(profile);
-                setOfflineSummary(summary);
+                publishStartupCounts(counts);
                 setIsUsingOfflineData(false);
                 setOfflineConnectionMode("online");
                 const connectedAt = Date.now();
@@ -1216,11 +1291,14 @@ export function App() {
               }
             }
             if (cancelled || sessionVersion !== authSessionVersion.current) return;
+            startupMark("revocation");
             if (!isDesktopRuntime() && session.username && await isOfflineScopeRevoked(offlineScopeKey(session.username))) {
+              startupMark("revocation", "failed");
               if (!cancelled && sessionVersion === authSessionVersion.current) invalidateOfflineSession();
               return;
             }
             if (cancelled || sessionVersion !== authSessionVersion.current) return;
+            startupMark("revocation", "end");
             if (nextStage.type === "welcome" || nextStage.type === "login") {
               resetReaderState();
             }
@@ -1229,15 +1307,9 @@ export function App() {
           return;
         } catch (error) {
           if (cancelled || sessionVersion !== authSessionVersion.current || manualOfflineMode.current) return;
-          if (await offerOfflineModeForError(error)) return;
-          if (!cancelled) {
-            setAuthError(
-              attempt >= AUTH_GATE_ERROR_VISIBLE_AFTER_ATTEMPT
-                ? `${t.auth.errors.session} ${userMessageForError(error, t.errors.api)}`
-                : null
-            );
-            setAppStage({ type: "auth-loading" });
-          }
+          // Offering a cache does not select it or suspend this retry loop.
+          offerOnError(error);
+          setAuthError(startupError(error, attempt, "session", t));
           await delay(authGateRetryDelayMs(attempt));
         }
       }
@@ -1247,16 +1319,19 @@ export function App() {
 
     return () => {
       cancelled = true;
+      gate.cancel();
     };
   }, [
     appStage.type,
+    isEnteringOfflineMode,
     applyOfflineBootstrap,
+    publishStartupCounts,
     authGateRetryToken,
     invalidateOfflineSession,
     markServerAvailable,
-    offerOfflineModeForError,
+    offerOfflineMode,
     resetReaderState,
-    t.auth.errors.session,
+    t.auth.errors,
     t.errors.api
   ]);
 
@@ -1300,32 +1375,45 @@ export function App() {
     };
   }, []);
 
+  // Read the latest account and counts without restarting a request on a cache refresh.
+  const offerSetupCache = useEffectEvent((reason: OfflineModePromptReason) =>
+    offerOfflineMode(reason, authUsername ? {
+      scopeKey: offlineScopeKey(authUsername),
+      snapshotId: offlineProfile?.username === authUsername ? offlineProfile.activeSnapshotId : null,
+      generatedAt: offlineSummary.generatedAt,
+      availableCount: offlineSummary.availableCount
+    } : undefined)
+  );
+
   useEffect(() => {
-    if (appStage.type !== "setup-status-loading") {
+    if (appStage.type !== "setup-status-loading" || isEnteringOfflineMode) {
       return;
     }
 
     let cancelled = false;
 
+    const gate = startupRequests(AUTH_GATE_REQUEST_TIMEOUT_MS);
     const sessionVersion = authSessionVersion.current;
+    const offerOnError = firstOfflineOffer(reason => offerSetupCache(reason));
     async function loadSetupStatus() {
       setAuthError(null);
 
       for (let attempt = 0; !cancelled; attempt += 1) {
         try {
-          const status = await withRequestTimeout(AUTH_GATE_REQUEST_TIMEOUT_MS, (signal) =>
+          const status = await gate.run("status", (signal) =>
             dibaoApi.getSetupStatus(signal, true)
           );
           if (cancelled || manualOfflineMode.current || sessionVersion !== authSessionVersion.current) return;
           const nextStage = stageForSetupStatus(status);
           if (status.setupCompleted && !status.coreDatabaseMigration?.blocking && !status.derivedDataUpgrade?.blocking) {
             // Older servers ignore the optional query; keep the separate read for them.
-            const settings = status.settings ?? await withRequestTimeout(
-              AUTH_GATE_REQUEST_TIMEOUT_MS, signal => dibaoApi.getSettings(signal)
+            const settings = status.settings ?? await gate.run(
+              "settings", signal => dibaoApi.getSettings(signal)
             );
             if (cancelled || manualOfflineMode.current || sessionVersion !== authSessionVersion.current) return;
             applySettings(settings);
             if (nextStage.type === "reader" && !isUsingOfflineData) {
+              startupMark("reader");
               // Use this authenticated response for the initial route too. Don't
               // open a recommendation session before resolving a latest home.
               hasLoadedSettingsForSession.current = true;
@@ -1346,6 +1434,7 @@ export function App() {
             }
           }
           if (!cancelled && !manualOfflineMode.current) {
+            offlinePromptRequestId.current += 1;
             markServerAvailable();
             setDerivedDataUpgrade(status.coreDatabaseMigration ?? status.derivedDataUpgrade ?? null);
             if (nextStage.type === "welcome") {
@@ -1360,15 +1449,9 @@ export function App() {
             requireReaderLogin();
             return;
           }
-          if (await offerOfflineModeForError(error)) return;
-          if (!cancelled) {
-            setAuthError(
-              attempt >= AUTH_GATE_ERROR_VISIBLE_AFTER_ATTEMPT
-                ? `${t.auth.errors.setupStatus} ${userMessageForError(error, t.errors.api)}`
-                : null
-            );
-            setAppStage({ type: "setup-status-loading" });
-          }
+          // Offering a cache does not select it or suspend this retry loop.
+          offerOnError(error);
+          setAuthError(startupError(error, attempt, "setupStatus", t));
           await delay(authGateRetryDelayMs(attempt));
         }
       }
@@ -1378,18 +1461,19 @@ export function App() {
 
     return () => {
       cancelled = true;
+      gate.cancel();
     };
   }, [
     appStage.type,
+    isEnteringOfflineMode,
     authGateRetryToken,
     isUsingOfflineData,
     offlineScope,
     applySettings,
     markServerAvailable,
-    offerOfflineModeForError,
     requireReaderLogin,
     resetReaderState,
-    t.auth.errors.setupStatus,
+    t.auth.errors,
     t.errors.api
   ]);
 
@@ -2035,6 +2119,14 @@ export function App() {
       channel?.close();
     };
   }, [invalidateOfflineSession, isUsingOfflineData, offlineReadingEnabled, offlineScope]);
+
+  const firstRowsRecorded = useRef(false);
+  useEffect(() => {
+    if (appStage.type === "reader" && appPage.type === "reader" && articles.length && !firstRowsRecorded.current) {
+      firstRowsRecorded.current = true;
+      startupMark("firstRows", "end");
+    }
+  }, [appStage.type, appPage.type, articles.length]);
 
   const loadArticles = useCallback(async (
     selection: SourceSelection,
@@ -4866,7 +4958,7 @@ export function App() {
         {pwaStatusBanner}
         <AuthGatePanel
           error={authError}
-          isSubmitting={false}
+          isSubmitting={isEnteringOfflineMode}
           loadingLabel={
             appStage.type === "setup-status-loading" ? t.auth.setupStatusLoading : t.auth.loading
           }

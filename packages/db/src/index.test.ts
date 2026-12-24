@@ -253,7 +253,8 @@ describe("db package", () => {
         "024",
         "025",
         "026",
-        "027"
+        "027",
+        "028"
       ]);
       expect(hasColumn(db, "article_states", "liked_at")).toBe(true);
       expect(hasColumn(db, "article_states", "last_action_at")).toBe(true);
@@ -827,7 +828,8 @@ describe("db package", () => {
         "024",
         "025",
         "026",
-        "027"
+        "027",
+        "028"
       ]);
 
       expect(getAppliedMigrations(db).find((migration) => migration.version === "004")?.checksum).toBe(checksum004);

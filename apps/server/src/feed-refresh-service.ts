@@ -69,6 +69,7 @@ export type FeedRefreshResult = {
 export type FeedRefreshServiceOptions = {
   db: DibaoDatabase;
   readerWaiting?: () => boolean;
+  navigationRemaining?: () => number;
   feeds: FeedRepository;
   articles: ArticleRepository;
   fetcher?: FeedFetcher;
@@ -108,11 +109,17 @@ export class FeedRefreshService {
     }
 
     try {
-      const parsed = await this.fetchAndParse(existing.feedUrl);
+      const navigation = this.options.navigationRemaining;
+      const parsed = await this.fetchAndParse(existing.feedUrl, navigation);
+      // A document can also arrive during parsing. This uses the same fixed
+      // deadline, not a new grace period. No transaction is held across await.
+      const remaining = navigation?.();
+      if (remaining) await yieldTimer(remaining);
       return this.writeParsedFeed({
         feedId: existing.id,
         feedUrl: existing.feedUrl,
         folderId: existing.folderId,
+        recheckFeed: Boolean(navigation),
         parsed
       });
     } catch (error) {
@@ -123,7 +130,7 @@ export class FeedRefreshService {
     }
   }
 
-  async fetchAndParse(feedUrl: string): Promise<ParsedFeed> {
+  async fetchAndParse(feedUrl: string, navigation?: () => number): Promise<ParsedFeed> {
     let result: { response: FeedFetchResponse; body: string };
     try {
       result = await controlledFetchText(feedUrl, {
@@ -151,6 +158,10 @@ export class FeedRefreshService {
       });
     }
 
+    // The network body is complete. Yield once before CPU-heavy XML/FTS work,
+    // without holding a socket, a write lock or a database snapshot.
+    const remaining = navigation?.();
+    if (remaining) await yieldTimer(remaining);
     try {
       return parseFeedXml(result.body, feedUrl);
     } catch (error) {
@@ -165,6 +176,7 @@ export class FeedRefreshService {
     feedUrl: string;
     folderId: string | null;
     parsed: ParsedFeed;
+    recheckFeed?: boolean;
   }): Promise<FeedRefreshResult> {
     const fetchedAt = this.now();
     const fullContent = {
@@ -174,18 +186,26 @@ export class FeedRefreshService {
       skipped: 0
     };
     const finalChangedIds = new Set<string>();
-    const existingFeed = this.options.feeds.findById(input.feedId);
-    const feed = this.options.feeds.upsert({
-      id: input.feedId,
-      folderId: input.folderId,
-      title: input.parsed.title,
-      siteUrl: input.parsed.siteUrl,
-      feedUrl: input.feedUrl,
-      description: input.parsed.description,
-      enabled: true,
-      fullContentMode: existingFeed?.fullContentMode ?? "feed_only",
-      now: fetchedAt
-    });
+    const saveFeed = () => {
+      const existingFeed = this.options.feeds.findById(input.feedId);
+      // Don't restore a removed or changed subscription after yielding. The
+      // ordinary retry, if still relevant, will fetch the current URL instead.
+      if (input.recheckFeed && (!existingFeed?.enabled || existingFeed.feedUrl !== input.feedUrl)) {
+        throw new FeedIngestionError("CONFLICT", 409, "Feed changed while refreshing");
+      }
+      return this.options.feeds.upsert({
+        id: input.feedId,
+        folderId: input.recheckFeed ? existingFeed!.folderId : input.folderId,
+        title: input.parsed.title,
+        siteUrl: input.parsed.siteUrl,
+        feedUrl: input.feedUrl,
+        description: input.parsed.description,
+        enabled: true,
+        fullContentMode: existingFeed?.fullContentMode ?? "feed_only",
+        now: fetchedAt
+      });
+    };
+    const feed = input.recheckFeed ? this.options.db.transaction(saveFeed).immediate() : saveFeed();
     let articlesCreated = 0;
     let articlesUpdated = 0;
     const articleIds: string[] = [];
@@ -202,8 +222,11 @@ export class FeedRefreshService {
     // A single large RSS transaction keeps SQLite's only writer lock for the
     // full feed/FTS write. Bound each lock window so the HTTP process can serve
     // session and list reads between batches.
-    let batchSize = FEED_WRITE_BATCH_SIZE;
     const waiting = this.options.readerWaiting;
+    // Start conservatively on the separate writer. A cold feed can spend the
+    // reader's entire budget before the first sample reaches the adaptive loop.
+    // The existing fast-commit path grows back to the normal batch size.
+    let batchSize = waiting ? 2 : FEED_WRITE_BATCH_SIZE;
     const prepare = (item: ParsedFeedItem) => {
       const feedContentHash = effectiveContentHash({
         title: item.title,
