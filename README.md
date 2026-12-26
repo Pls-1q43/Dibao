@@ -21,7 +21,7 @@
 <p align="center">
   <a href="https://github.com/Pls-1q43/Dibao"><img alt="GitHub repository" src="https://img.shields.io/badge/GitHub-Pls--1q43%2FDibao-111827?logo=github" /></a>
   <a href="./compose.yaml"><img alt="Docker Compose" src="https://img.shields.io/badge/Docker_Compose-ready-2563eb?logo=docker&logoColor=white" /></a>
-  <a href="./docs/release-notes-v0.4.2.md"><img alt="Release notes" src="https://img.shields.io/badge/release_notes-v0.4.2-2f6f5e" /></a>
+  <a href="./docs/release-notes-v0.4.5.md"><img alt="Release notes" src="https://img.shields.io/badge/release_notes-v0.4.5-2f6f5e" /></a>
 </p>
 
 ---
@@ -43,7 +43,7 @@
 - [备份与升级](#备份与升级)
 - [许可证](#许可证)
 - [常见问题](#常见问题)
-- [发布说明](./docs/release-notes-v0.4.2.md#简体中文)
+- [发布说明](./docs/release-notes-v0.4.5.md#简体中文)
 - [Roadmap](https://github.com/users/Pls-1q43/projects/1)
 
 ### 它解决什么问题
@@ -89,7 +89,7 @@ name: dibao
 
 services:
   dibao:
-    image: ghcr.io/pls-1q43/dibao:v0.4.2
+    image: ghcr.io/pls-1q43/dibao:v0.4.5
     restart: unless-stopped
     ports:
       - "8080:8080"
@@ -195,7 +195,7 @@ docker compose stop
 tar czf "dibao-data-backup-$(date +%Y%m%d-%H%M%S).tgz" -C data .
 ```
 
-升级发布镜像时，修改 `compose.yaml` 里的 image tag，然后运行：
+确认备份可读、可恢复后，保留原 `/data` 挂载，将 `compose.yaml` 中的镜像改为 `ghcr.io/pls-1q43/dibao:v0.4.5`。只启动一个实例：
 
 ```bash
 docker compose pull
@@ -203,11 +203,11 @@ docker compose up -d
 docker compose ps
 ```
 
-v0.4.1 → v0.4.2 无新增 SQL 迁移或强制派生数据更新。更旧版本仍自动执行 `027_recommendation_sessions.sql` 及其他未应用的历史迁移，并在需要时进入阻塞式推荐数据升级页面。期间普通功能暂停，升级完成后恢复；复用已有向量，不重新计算 Embeddings。
+从 v0.4.2 升到 v0.4.5，首次启动会运行 `028_reader_access.sql`，为阅读相关查询建立六个索引。文章多时请留足磁盘空间和时间。更旧版本会自动补齐历史迁移，必要时暂停普通功能，等推荐数据升级完成。升级会复用已有向量，不重新计算 Embeddings。
 
-升级后检查 `/api/system/health` 的 `data.ok: true`、`data.version: "0.4.2"`，还须在登录后检查 `/api/system/upgrade/status`：现有数据的派生升级应为 `data.id: "recommendation-contract"`、`data.state: "completed"`、`data.blocking: false`。全新空库可为 `not_required` 且不阻塞。HTTP 200 或容器 healthy 不代表升级完成。
+升级后检查 `/api/system/health` 的 `data.ok: true`、`data.version: "0.4.5"`，还须在登录后检查 `/api/system/upgrade/status`：现有数据的派生升级应为 `data.id: "recommendation-contract"`、`data.state: "completed"`、`data.blocking: false`。全新空库可为 `not_required` 且不阻塞。HTTP 200 或容器 healthy 不代表升级完成。
 
-回滚前停止新容器，在干净目录或新 volume 恢复升级前的完整 `/data` 备份，再启动旧镜像。不要让旧版本直接读取已迁移的数据库，也不要把备份覆盖到留有新 WAL 文件的目录。详见 [v0.4.1 安装与回滚说明](./docs/release-notes-v0.4.1.md#简体中文)。
+回退前停止新容器，另存当前完整数据。旧备份不含升级后的新增内容，请先确认如何保留这些改动。将升级前的完整 `/data` 备份恢复到干净的独立目录或新卷，核对后再切回旧镜像。不要让旧版直接读取已迁移的数据库，也不要覆盖留有新版 WAL 文件的目录。详见 [v0.4.5 发布说明](./docs/release-notes-v0.4.5.md#简体中文)。
 
 ### 许可证
 

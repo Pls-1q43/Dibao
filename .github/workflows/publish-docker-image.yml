@@ -269,7 +269,7 @@ jobs:
         with:
           name: Release-assets
           path: .tmp/release-assets
-      - name: Publish three-language notes and directly installable desktop assets
+      - name: Publish validated release notes and directly installable desktop assets
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RELEASE_TAG: ${{ github.ref_name }}

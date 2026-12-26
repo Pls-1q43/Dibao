@@ -1,4 +1,4 @@
-export const dibaoVersion = "0.4.2";
+export const dibaoVersion = "0.4.5";
 
 export type DibaoSentryConfig = {
   dsn: string;
