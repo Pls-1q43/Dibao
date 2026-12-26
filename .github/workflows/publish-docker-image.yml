@@ -67,7 +67,8 @@ jobs:
   publish:
     needs: [source, desktop]
     name: Gate, stage, verify and promote the exact multiarch image
-    runs-on: ubuntu-latest
+    # Playwright 1.60 cannot install Chromium dependencies on Ubuntu 26.04.
+    runs-on: ubuntu-24.04
     timeout-minutes: 120
     steps:
       - name: Check out release source and historical tags
