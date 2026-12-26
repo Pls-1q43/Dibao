@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { setImmediate as delayImmediate } from "node:timers/promises";
+import { setImmediate as delayImmediate, setTimeout as yieldTimer } from "node:timers/promises";
 import {
   FeedParseError,
   normalizeFeedUrl,
@@ -68,6 +68,8 @@ export type FeedRefreshResult = {
 
 export type FeedRefreshServiceOptions = {
   db: DibaoDatabase;
+  readerWaiting?: () => boolean;
+  navigationRemaining?: () => number;
   feeds: FeedRepository;
   articles: ArticleRepository;
   fetcher?: FeedFetcher;
@@ -107,11 +109,17 @@ export class FeedRefreshService {
     }
 
     try {
-      const parsed = await this.fetchAndParse(existing.feedUrl);
+      const navigation = this.options.navigationRemaining;
+      const parsed = await this.fetchAndParse(existing.feedUrl, navigation);
+      // A document can also arrive during parsing. This uses the same fixed
+      // deadline, not a new grace period. No transaction is held across await.
+      const remaining = navigation?.();
+      if (remaining) await yieldTimer(remaining);
       return this.writeParsedFeed({
         feedId: existing.id,
         feedUrl: existing.feedUrl,
         folderId: existing.folderId,
+        recheckFeed: Boolean(navigation),
         parsed
       });
     } catch (error) {
@@ -122,7 +130,7 @@ export class FeedRefreshService {
     }
   }
 
-  async fetchAndParse(feedUrl: string): Promise<ParsedFeed> {
+  async fetchAndParse(feedUrl: string, navigation?: () => number): Promise<ParsedFeed> {
     let result: { response: FeedFetchResponse; body: string };
     try {
       result = await controlledFetchText(feedUrl, {
@@ -150,6 +158,10 @@ export class FeedRefreshService {
       });
     }
 
+    // The network body is complete. Yield once before CPU-heavy XML/FTS work,
+    // without holding a socket, a write lock or a database snapshot.
+    const remaining = navigation?.();
+    if (remaining) await yieldTimer(remaining);
     try {
       return parseFeedXml(result.body, feedUrl);
     } catch (error) {
@@ -164,6 +176,7 @@ export class FeedRefreshService {
     feedUrl: string;
     folderId: string | null;
     parsed: ParsedFeed;
+    recheckFeed?: boolean;
   }): Promise<FeedRefreshResult> {
     const fetchedAt = this.now();
     const fullContent = {
@@ -173,18 +186,26 @@ export class FeedRefreshService {
       skipped: 0
     };
     const finalChangedIds = new Set<string>();
-    const existingFeed = this.options.feeds.findById(input.feedId);
-    const feed = this.options.feeds.upsert({
-      id: input.feedId,
-      folderId: input.folderId,
-      title: input.parsed.title,
-      siteUrl: input.parsed.siteUrl,
-      feedUrl: input.feedUrl,
-      description: input.parsed.description,
-      enabled: true,
-      fullContentMode: existingFeed?.fullContentMode ?? "feed_only",
-      now: fetchedAt
-    });
+    const saveFeed = () => {
+      const existingFeed = this.options.feeds.findById(input.feedId);
+      // Don't restore a removed or changed subscription after yielding. The
+      // ordinary retry, if still relevant, will fetch the current URL instead.
+      if (input.recheckFeed && (!existingFeed?.enabled || existingFeed.feedUrl !== input.feedUrl)) {
+        throw new FeedIngestionError("CONFLICT", 409, "Feed changed while refreshing");
+      }
+      return this.options.feeds.upsert({
+        id: input.feedId,
+        folderId: input.recheckFeed ? existingFeed!.folderId : input.folderId,
+        title: input.parsed.title,
+        siteUrl: input.parsed.siteUrl,
+        feedUrl: input.feedUrl,
+        description: input.parsed.description,
+        enabled: true,
+        fullContentMode: existingFeed?.fullContentMode ?? "feed_only",
+        now: fetchedAt
+      });
+    };
+    const feed = input.recheckFeed ? this.options.db.transaction(saveFeed).immediate() : saveFeed();
     let articlesCreated = 0;
     let articlesUpdated = 0;
     const articleIds: string[] = [];
@@ -196,23 +217,60 @@ export class FeedRefreshService {
       item: ParsedFeedItem;
       feedContentHash: string;
     }> = [];
+    const recordIndexByArticleId = new Map<string, number>();
 
     // A single large RSS transaction keeps SQLite's only writer lock for the
     // full feed/FTS write. Bound each lock window so the HTTP process can serve
     // session and list reads between batches.
-    for (const items of chunkItems(input.parsed.items, FEED_WRITE_BATCH_SIZE)) {
-      const batch = this.options.db.transaction(() => {
+    const waiting = this.options.readerWaiting;
+    // Start conservatively on the separate writer. A cold feed can spend the
+    // reader's entire budget before the first sample reaches the adaptive loop.
+    // The existing fast-commit path grows back to the normal batch size.
+    let batchSize = waiting ? 2 : FEED_WRITE_BATCH_SIZE;
+    const prepare = (item: ParsedFeedItem) => {
+      const feedContentHash = effectiveContentHash({
+        title: item.title,
+        summary: item.summary,
+        contentHtml: item.contentHtml,
+        contentText: item.contentText,
+        source: "feed"
+      });
+      return { item, feedContentHash, articleInput: articleInputForFeedItem(feed, item, fetchedAt, feedContentHash) };
+    };
+    const prepared: Array<ReturnType<typeof prepare>> = [];
+    for (let offset = 0; offset < input.parsed.items.length;) {
+      // Keep an interrupted batch's tail. Do not rehash it on every yield.
+      if (!prepared.length) prepared.push(...input.parsed.items.slice(offset, offset + batchSize).map(prepare));
+      const startOffset = offset;
+      // Only the dedicated worker has this hint. Never sleep with the WAL
+      // writer reserved. A stale signal cannot prevent forward progress.
+      if (waiting?.()) await yieldTimer(12);
+      const write = () => {
         const result: typeof records = [];
-        for (const item of items) {
-          const feedContentHash = effectiveContentHash({
-            title: item.title,
-            summary: item.summary,
-            contentHtml: item.contentHtml,
-            contentText: item.contentText,
-            source: "feed"
-          });
-          const articleInput = articleInputForFeedItem(feed, item, fetchedAt, feedContentHash);
-          const existing = this.options.articles.findById(articleInput.id);
+        for (const [index, { item, feedContentHash, articleInput }] of prepared.entries()) {
+          // Finish FTS for every processed item before yielding the writer.
+          // Move the cursor even for skipped GUID conflicts and tombstones.
+          if (index > 0 && waiting?.()) break;
+          offset++;
+          const existingById = this.options.articles.findById(articleInput.id);
+          const canonicalUrlHolder =
+            articleInput.canonicalUrl &&
+            existingById?.canonicalUrl !== articleInput.canonicalUrl
+              ? this.options.articles.findByFeedIdAndCanonicalUrl(
+                  feed.id,
+                  articleInput.canonicalUrl
+                )
+              : null;
+          if (
+            existingById &&
+            canonicalUrlHolder &&
+            canonicalUrlHolder.id !== existingById.id
+          ) {
+            // The feed moved this GUID onto a URL another live article owns. Neither
+            // identity can be rebound without orphaning history, so skip the item.
+            continue;
+          }
+          const existing = existingById ?? canonicalUrlHolder;
           const existingContentHash = existing?.contentHash ?? null;
           const article = this.options.articles.upsert(articleInput);
           if (isRetentionDeletedArticle(article)) {
@@ -238,12 +296,40 @@ export class FeedRefreshService {
           }
         }
         return result;
-      })();
+      };
+      const { articles } = this.options;
+      const writeStart = performance.now();
+      const batch = this.options.db.transaction(() =>
+        articles.withFeedBatchIndexing ? articles.withFeedBatchIndexing(write) : write()
+      ).immediate();
+      const writeMs = performance.now() - writeStart;
+      prepared.splice(0, offset - startOffset);
       for (const record of batch) {
-        articleIds.push(record.article.id);
-        records.push(record);
+        const existingIndex = recordIndexByArticleId.get(record.article.id);
+        if (existingIndex === undefined) {
+          recordIndexByArticleId.set(record.article.id, records.length);
+          articleIds.push(record.article.id);
+          records.push(record);
+          continue;
+        }
+        // Use the final content but compare it with the state before this refresh,
+        // not an intermediate duplicate that may already have the same hash.
+        records[existingIndex] = {
+          ...record,
+          existingContentHash: records[existingIndex]!.existingContentHash
+        };
       }
-      await delayImmediate();
+      // Let another process take the WAL writer between batches. An immediate
+      // alone can reacquire it on the same turn, starving online actions.
+      if (offset < input.parsed.items.length) {
+        // On a constrained host leave at least two 4ms reader retry turns
+        // after an expensive commit. Shrink only slow batches, not the feed.
+        if (writeMs > 60) batchSize = Math.max(2, Math.floor(batchSize / 2));
+        else if (writeMs < 15) batchSize = Math.min(FEED_WRITE_BATCH_SIZE, batchSize + 1);
+        await yieldTimer(writeMs >= 20 ? 10 : 1);
+      } else {
+        await delayImmediate();
+      }
     }
 
     this.options.feeds.recordFetchSuccess(feed.id, fetchedAt);
@@ -348,14 +434,6 @@ export class FeedRefreshService {
       fullContent
     };
   }
-}
-
-function chunkItems<T>(items: readonly T[], size: number): T[][] {
-  const chunks: T[][] = [];
-  for (let offset = 0; offset < items.length; offset += size) {
-    chunks.push(items.slice(offset, offset + size));
-  }
-  return chunks;
 }
 
 function normalizeHttpFeedUrl(input: string): string {

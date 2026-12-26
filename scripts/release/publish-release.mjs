@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { createHash } from "node:crypto";
 import { createReadStream } from "node:fs";
 import { findReleaseByTag, assertUploadedRelease } from "./github-release.mjs";
+import { assertReleaseNotes } from "./notes.mjs";
 
 const directory = process.argv[2];
 const manifest = JSON.parse(await readFile(join(directory, "release-manifest.json"), "utf8"));
@@ -14,7 +15,7 @@ const revision = execFileSync("git", ["rev-parse", `${tag}^{commit}`], { encodin
 assert.equal(revision, manifest.revision, "Tag differs from the verified desktop source");
 const notes = `docs/release-notes-${tag}.md`;
 const text = await readFile(notes, "utf8");
-for (const language of ["## 简体中文", "## 日本語", "## English"]) assert(text.includes(language), "Missing user-facing release notes language");
+assertReleaseNotes(manifest.version, text);
 const names = await readdir(directory);
 const files = names.map(name => join(directory, name));
 const expected = [];

@@ -1,6 +1,7 @@
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import Database from "better-sqlite3";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   SqliteArticleFtsIndex,
@@ -252,7 +253,8 @@ describe("db package", () => {
         "024",
         "025",
         "026",
-        "027"
+        "027",
+        "028"
       ]);
       expect(hasColumn(db, "article_states", "liked_at")).toBe(true);
       expect(hasColumn(db, "article_states", "last_action_at")).toBe(true);
@@ -826,7 +828,8 @@ describe("db package", () => {
         "024",
         "025",
         "026",
-        "027"
+        "027",
+        "028"
       ]);
 
       expect(getAppliedMigrations(db).find((migration) => migration.version === "004")?.checksum).toBe(checksum004);
@@ -905,6 +908,22 @@ describe("db package", () => {
     } finally {
       db.close();
     }
+  });
+
+  it.each([undefined, "embedding_generate"] as const)("restores FIFO for due, unattempted vector jobs after foreground deferral (%s)", (type) => {
+    const db = openDatabase(tempDatabasePath(), { migrate: true });
+    try {
+      const jobs = new SqliteJobRepository(db);
+      for (const [i, id] of ["early", "later", "last"].entries()) {
+        jobs.enqueue({ id, type: "embedding_generate", payloadJson: "{}", maxAttempts: 3,
+          runAfter: 100 + i, now: 100 + i });
+      }
+      expect(jobs.claimNextDue(100, type)?.id).toBe("early");
+      jobs.defer("early", "foreground", 200, 101);
+      expect(jobs.claimNextDue(199, type)?.id).toBe("later");
+      expect(jobs.claimNextDue(200, type)).toMatchObject({ id: "early", attempts: 1 });
+      expect(jobs.claimNextDue(200, type)?.id).toBe("last");
+    } finally { db.close(); }
   });
 
   it("claims due jobs by priority before older lower-priority work", () => {
@@ -1076,6 +1095,61 @@ describe("db package", () => {
     }
   });
 
+  it("keeps reader feed rows identical to scheduler rows when sampling recent timestamps", () => {
+    const db = openDatabase(":memory:", { migrate: true });
+    try {
+      const feeds = new SqliteFeedRepository(db);
+      const articles = new SqliteArticleRepository(db);
+      const hour = 3_600_000;
+      expect(feeds.listForReader({})).toEqual([]);
+      new SqliteFeedFolderRepository(db).upsert({ id: "group", title: "Group" });
+      for (const id of ["auto", "fixed", "empty", "disabled", "gone"]) {
+        feeds.upsert({
+          id, title: id === "auto" ? "SAME" : "same", feedUrl: `https://example.com/${id}`,
+          folderId: id === "auto" || id === "disabled" ? "group" : null,
+          enabled: id !== "disabled", now: 1
+        });
+        feeds.recordFetchSuccess(id, 200 * hour);
+        if (id === "empty") continue;
+        for (let i = 0; i < 26; i++) {
+          const key = `${id}_${i}`;
+          const time = (i < 4 ? i : 50 + 2 * Math.min(i, 22)) * hour;
+          articles.upsert({
+            id: key, feedId: id, url: `https://example.com/${key}`, title: key, dedupeKey: key,
+            publishedAt: i % 2 ? time : null, discoveredAt: time, now: time
+          });
+        }
+      }
+      db.exec(`
+        update feeds set fetch_interval_minutes = 15 where id = 'fixed';
+        update articles set status = 'deleted', published_at = 990000000 where id = 'auto_25';
+        update articles set deleted_at = 1, published_at = 980000000 where id = 'auto_24';
+      `);
+      feeds.softDelete("gone", 201 * hour);
+      feeds.recordFetchFailure("disabled", "unavailable", 201 * hour);
+      for (const folderId of [undefined, null, "group", "absent"]) {
+        for (const enabled of [undefined, true, false]) {
+          const filter = { ...(folderId !== undefined && { folderId }), ...(enabled !== undefined && { enabled }) };
+          expect(feeds.listForReader(filter)).toEqual(feeds.list(filter));
+        }
+      }
+      const rows = feeds.listForReader({});
+      expect(rows.map((row) => row.id)).toEqual(["auto", "disabled", "empty", "fixed"]);
+      expect(rows[0]?.nextRefreshAt).toBe(202 * hour);
+      expect(rows[2]?.nextRefreshAt).toBe(201 * hour);
+      expect(rows[3]?.nextRefreshAt).toBe(200 * hour + 15 * 60_000);
+      for (let i = 0; i < 14; i++) {
+        feeds.upsert({ id: `extra${i}`, title: `extra${i}`, feedUrl: `https://example.com/extra${i}`, now: 1 });
+      }
+      expect(() => [...feeds.readerBatches({})]).toThrow("snapshot");
+      const batches = db.transaction(() => [...feeds.readerBatches({})])();
+      expect(batches.map(batch => batch.length)).toEqual([8, 8, 2]);
+      expect(batches.flat()).toEqual(feeds.list({}));
+    } finally {
+      db.close();
+    }
+  });
+
   it("derives feed next refresh times from recent article frequency", () => {
     const db = openDatabase(tempDatabasePath(), { migrate: true });
     try {
@@ -1178,9 +1252,10 @@ describe("db package", () => {
       expect(articles.findById("article_effective_content")?.contentHash).toBe(
         "full-content-hash"
       );
-      expect(articles.search({ query: "searchablehashmarker" }).items.map((item) => item.id)).toEqual([
-        "article_effective_content"
-      ]);
+      expect(articles.search({ query: "searchablehashmarker" }).items).toEqual([]);
+      expect(
+        articles.search({ query: "searchablehashmarker", scope: "full_text" }).items.map((item) => item.id)
+      ).toEqual(["article_effective_content"]);
     } finally {
       db.close();
     }
@@ -1553,6 +1628,41 @@ describe("db package", () => {
     }
   });
 
+  it("takes one deferred snapshot for vector planning and leaves the caller's transaction intact", () => {
+    const boundaries: string[] = [];
+    const db = new Database(":memory:", {
+      verbose(sql) {
+        if (/^(begin|commit|rollback|savepoint|release)\b/i.test(String(sql))) {
+          boundaries.push(String(sql).toUpperCase());
+        }
+      }
+    });
+    try {
+      db.exec(`
+        create table embedding_indexes(id, dimension, table_name, created_at);
+        create table article_embeddings(embedding_index_id);
+        create table article_vector_rows(embedding_index_id);
+      `);
+      const store = new SqliteVecVectorStore(db);
+      expect(store.listCosineUpgradePlans()).toEqual([]);
+      expect(boundaries).toEqual(["BEGIN DEFERRED", "COMMIT"]);
+      db.exec("insert into embedding_indexes values ('broken', 2, 'not safe', 1)");
+      expect(() => store.listCosineUpgradePlans()).toThrow("Unsafe sqlite-vec table name");
+      expect(db.inTransaction).toBe(false);
+      db.transaction(() => {
+        boundaries.length = 0;
+        expect(() => store.listCosineUpgradePlans()).toThrow("Unsafe sqlite-vec table name");
+        expect(db.inTransaction).toBe(true);
+        db.exec("delete from embedding_indexes");
+        expect(store.listCosineUpgradePlans()).toEqual([]);
+        expect(boundaries).toEqual([]);
+      })();
+      expect(db.inTransaction).toBe(false);
+    } finally {
+      db.close();
+    }
+  });
+
   it("requires an explicit blocking upgrade before using legacy L2 vector tables", () => {
     const db = openDatabase(tempDatabasePath(), { migrate: true });
     try {
@@ -1700,6 +1810,20 @@ describe("db package", () => {
         "article_cosine_axis",
         "article_l2_near"
       ]);
+      expect(vectorStore.listCosineUpgradePlans()).toEqual([]);
+      // Capacity is not cardinality. Leave a hole without touching the two
+      // logical tables and check both the transaction and its rollback.
+      db.exec("begin immediate");
+      try {
+        db.exec(`delete from vec_articles_index_vec_metric where rowid =
+          (select min(vec_rowid) from article_vector_rows where embedding_index_id = 'index_vec_metric')`);
+        expect(vectorStore.listCosineUpgradePlans()).toMatchObject([
+          { embeddingIndexId: "index_vec_metric", reason: "vector_row_count_mismatch" }
+        ]);
+      } finally {
+        db.exec("rollback");
+      }
+      expect(vectorStore.listCosineUpgradePlans()).toEqual([]);
       expect(
         (
           db
@@ -1754,7 +1878,7 @@ describe("db package", () => {
           feedId: "feed_search",
           title: "Release notes",
           summary: "Content match",
-          content: "This article discusses alpha launch experiments in detail.",
+          content: "This article discusses alpha launch experiments in detail. 这是潮间纪事的折页%_\\卷附录。",
           publishedAt: 2000
         },
         {
@@ -1762,7 +1886,7 @@ describe("db package", () => {
           feedId: "feed_search",
           title: "腾讯研究院发布报告",
           summary: "中文搜索 fixture",
-          content: "报告关注本地推荐系统。",
+          content: "报告关注本地推荐系统。对照折页%甲\\卷附录。",
           publishedAt: 3000
         },
         {
@@ -1883,8 +2007,17 @@ describe("db package", () => {
       expect(articles.search({ query: "report" }).items.map((article) => article.id)).toEqual([
         "article_title"
       ]);
-      expect(articles.search({ query: "experiments" }).items.map((article) => article.id)).toEqual([
-        "article_content"
+      for (const query of ["experiments", "潮间纪事", "折页%_\\卷", "%_\\"]) {
+        const defaultResult = articles.search({ query });
+        expect(defaultResult.items).toEqual([]);
+        expect(defaultResult.unreadCount).toBe(0);
+        const fullResult = articles.search({ query, scope: "full_text" });
+        expect(fullResult.items.map((article) => article.id)).toEqual(["article_content"]);
+        expect(fullResult.unreadCount).toBe(1);
+      }
+      // The second OR term must be scoped too, even though it follows punctuation.
+      expect(articles.search({ query: "report+experiments" }).items.map((article) => article.id)).toEqual([
+        "article_title"
       ]);
       expect(articles.search({ query: "腾讯" }).items.map((article) => article.id)).toEqual([
         "article_cjk"
@@ -1914,18 +2047,18 @@ describe("db package", () => {
         articles.search({ query: "alpha", state: "read" }).items.map((article) => article.id)
       ).toEqual(["article_read"]);
       expect(
-        articles.search({ query: "alpha", state: "unread", limit: 20 }).items.map((article) => article.id)
-      ).toEqual(["article_other_feed", "article_title", "article_content"]);
+        articles.search({ query: "alpha", state: "unread", sort: "latest", limit: 20 }).items.map((article) => article.id)
+      ).toEqual(["article_other_feed", "article_title"]);
       expect(
         articles.search({ query: "alpha", from: 1500, to: 4500, limit: 20 }).items.map((article) => article.id)
-      ).toEqual(["article_favorite", "article_content"]);
+      ).toEqual(["article_favorite"]);
 
       const firstPage = articles.search({ query: "alpha", limit: 1 });
       expect(firstPage.items).toHaveLength(1);
       expect(firstPage.nextOffset).toBe(1);
 
       expect(
-        articles.search({ query: "launch", sort: "relevance", limit: 2 }).items.map((article) => article.id)
+        articles.search({ query: "launch", scope: "full_text", sort: "relevance", limit: 2 }).items.map((article) => article.id)
       ).toEqual(["article_title", "article_content"]);
       expect(
         articles.search({ query: "alpha", sort: "latest", limit: 2 }).items.map((article) => article.id)
@@ -1933,6 +2066,7 @@ describe("db package", () => {
       expect(
         articles.search({
           query: "alpha",
+          scope: "full_text",
           sort: "recommended",
           rankContext: "ctx_search",
           limit: 2
@@ -1946,7 +2080,8 @@ describe("db package", () => {
           limit: 2
         }).items.map((article) => article.id)
       ).toEqual(["article_read", "article_favorite"]);
-      expect(articles.search({ query: "alpha" }).unreadCount).toBe(3);
+      expect(articles.search({ query: "alpha" }).unreadCount).toBe(2);
+      expect(articles.search({ query: "alpha", scope: "full_text" }).unreadCount).toBe(3);
       expect(articles.search({ query: "   " })).toEqual({
         items: [],
         nextOffset: null,

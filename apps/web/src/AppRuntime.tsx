@@ -1,9 +1,11 @@
 import type { ChangeEvent, CSSProperties, FormEvent, MouseEvent, RefObject } from "react";
-import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useEffectEvent, useMemo, useRef, useState } from "react";
+import { startupMark, startupRequests } from "./startupTiming.js";
 import { dibaoVersion } from "@dibao/shared";
 import { isDesktopRuntime, isLocalServiceOffline } from "./desktop.js";
 import {
   ApiRequestError,
+  isSessionChallenge,
   defaultAppSettings,
   dibaoApi,
   userMessageForError,
@@ -69,6 +71,8 @@ import {
   unreadCountWithKnownLocalStates,
   unreadCountAfterStateChange
 } from "./articleListState.js";
+import { OnlineReaderState } from "./onlineReaderState.js";
+import { ProgressFeedback, type ProgressHint } from "./progressFeedback.js";
 import styles from "./design-system/AppShell/AppShell.module.css";
 import { FeedManagementWorkspace } from "./FeedManagementPanel.js";
 import {
@@ -87,7 +91,7 @@ import {
   storeTelemetryPreference
 } from "./telemetry.js";
 import { PwaStatusBanner, SetupWelcomePanel, AuthGatePanel, DerivedDataUpgradePanel, SetupSourcesPanel, SetupOptionalPluginsPanel } from "./setup/SetupPanels.js";
-import { FeedPanel, ArticleListPanel, SearchResultsPanel, ArticleDetailPanel, ArticleExplanationDialog, NavigationIcon, ActionIcon, type OfflineReaderStatus, type PluginActionButton, type PluginActionContext, type ReaderDiscoveryPanelState } from "./reader/ReaderPanels.js";
+import { FeedPanel, ArticleListPanel, SearchResultsPanel, ArticleDetailPanel, ArticleExplanationDialog, NavigationIcon, ActionIcon, type OfflineReaderStatus, type PluginActionButton, type PluginActionContext, type ReaderDiscoveryPanelState, type ReaderArticleDetail } from "./reader/ReaderPanels.js";
 import {
   activateOfflineImageScope,
   cacheOnlineArticleDetail,
@@ -97,6 +101,7 @@ import {
   clearPendingServerLogout,
   getOfflineArticleDetail,
   getOfflineCacheSummary,
+  readOfflineCacheCounts,
   hasPendingServerLogout,
   isOfflineScopeRevoked,
   isOfflineScopeRevokedInStorage,
@@ -107,6 +112,7 @@ import {
   offlineModePromptReasonForError,
   offlineScopeKey,
   queueOfflineArticleAction,
+  readOfflineAvailableCount,
   readOfflineBootstrap,
   readOfflineProfile,
   refreshOfflineSnapshot,
@@ -197,8 +203,39 @@ const ARTICLE_STATE_OVERLAY_STORAGE_KEY = "dibao:article-state-overlay:v1";
 const ARTICLE_STATE_OVERLAY_TTL_MS = 24 * 60 * 60 * 1000;
 const ARTICLE_STATE_OVERLAY_LIMIT = 500;
 const RECOMMENDATION_SESSION_STORAGE_PREFIX = "dibao:recommendation-session:v1:";
+const SIDEBAR_COLLAPSED_STORAGE_KEY = "dibao:sidebar-collapsed:v1";
 const AUTH_GATE_RETRY_DELAYS_MS = [500, 1500, 3000, 5000, 10_000, 30_000] as const;
 const AUTH_GATE_ERROR_VISIBLE_AFTER_ATTEMPT = 1;
+
+function startupError(error: unknown, attempt: number, stage: "session" | "setupStatus", t: Dictionary) {
+  const timeout = isAbortError(error);
+  if (attempt < AUTH_GATE_ERROR_VISIBLE_AFTER_ATTEMPT && !timeout &&
+      !(error instanceof ApiRequestError && error.status === 525)) return null;
+  const reason = timeout ? t.auth.errors.timeout
+    : error instanceof ApiRequestError && error.code === "DATABASE_BUSY" ? t.auth.errors.busy
+    : userMessageForError(error, t.errors.api);
+  return `${t.auth.errors[stage]} ${reason} ${t.auth.errors.retrying}`;
+}
+
+// A 429, for example, must not consume the opportunity to offer a cache on a later 525.
+function firstOfflineOffer(offer: (reason: OfflineModePromptReason) => Promise<boolean>) {
+  let checked = false;
+  return (error: unknown) => {
+    if (checked) return;
+    const reason = offlineModePromptReasonForError(error);
+    if (!reason) return;
+    checked = true;
+    void offer(reason);
+  };
+}
+
+function readSidebarCollapsed(): boolean {
+  try {
+    return window.localStorage.getItem(SIDEBAR_COLLAPSED_STORAGE_KEY) === "1";
+  } catch {
+    return false;
+  }
+}
 
 function authGateRetryDelayMs(attempt: number): number {
   return AUTH_GATE_RETRY_DELAYS_MS[
@@ -305,9 +342,9 @@ const idleDiscoveryState: ReaderDiscoveryPanelState = {
 
 async function withRequestTimeout<T>(
   timeoutMs: number,
-  run: (signal: AbortSignal) => Promise<T>
+  run: (signal: AbortSignal) => Promise<T>,
+  controller = new AbortController()
 ): Promise<T> {
-  const controller = new AbortController();
   const timeoutId = window.setTimeout(() => controller.abort(), timeoutMs);
   try {
     return await run(controller.signal);
@@ -337,9 +374,10 @@ function delay(ms: number): Promise<void> {
   return new Promise((resolve) => window.setTimeout(resolve, ms));
 }
 
-function articleDetailPlaceholder(article: ArticleListItem): ArticleDetail {
+function articleDetailPlaceholder(article: ArticleListItem): ReaderArticleDetail {
   return {
     ...article,
+    readerListPreview: true,
     contentHtml: null,
     contentText: article.summary,
     extractionStatus: "pending",
@@ -429,6 +467,8 @@ export function App() {
     initialReaderFilters.sourceSelection
   );
   const [appPage, setAppPage] = useState<AppPage>(initialRoute.page);
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(readSidebarCollapsed);
+  const [immersiveReading, setImmersiveReading] = useState(false);
   const [unreadOnly, setUnreadOnly] = useState(initialReaderFilters.unreadOnly);
   const [timeWindow, setTimeWindow] = useState<ArticleTimeWindow>(
     initialReaderFilters.timeWindow
@@ -457,7 +497,7 @@ export function App() {
   const [selectedArticleId, setSelectedArticleId] = useState<string | null>(
     initialRoute.articleId
   );
-  const [articleDetail, setArticleDetail] = useState<ArticleDetail | null>(null);
+  const [articleDetail, setArticleDetail] = useState<ReaderArticleDetail | null>(null);
   const [relatedDiscovery, setRelatedDiscovery] =
     useState<ReaderDiscoveryPanelState>(idleDiscoveryState);
   const [personalizedDiscovery, setPersonalizedDiscovery] =
@@ -521,6 +561,7 @@ export function App() {
   const [detailError, setDetailError] = useState<string | null>(null);
   const [explanationError, setExplanationError] = useState<string | null>(null);
   const [listExplanationError, setListExplanationError] = useState<string | null>(null);
+  const [failedOpenId, setFailedOpenId] = useState<string | null>(null);
   const [articleActionError, setArticleActionError] = useState<string | null>(null);
   const [readerCommandError, setReaderCommandError] = useState<string | null>(null);
   const [isMarkingScopeRead, setIsMarkingScopeRead] = useState(false);
@@ -543,6 +584,7 @@ export function App() {
     useState<OfflineConnectionMode>("online");
   const [offlineModePrompt, setOfflineModePrompt] = useState<{
     reason: OfflineModePromptReason;
+    scopeKey: string;
     availableCount: number;
   } | null>(null);
   const [isEnteringOfflineMode, setIsEnteringOfflineMode] = useState(false);
@@ -559,6 +601,20 @@ export function App() {
   const selectedArticleIdRef = useRef<string | null>(selectedArticleId);
   const articleStateById = useRef(new Map<string, ArticleState>(initialArticleStateOverlay.states));
   const articleStateVersions = useRef(new Map<string, number>());
+  const onlineReaderState = useRef(new OnlineReaderState());
+  const progressResets = useRef(new Map<string, number>());
+  const progressScope = authUsername && offlineProfile?.username === authUsername
+    ? offlineProfile.progressScope : undefined;
+  const receipts = useMemo(() => new ProgressFeedback(progressScope), [authUsername, progressScope]);
+  const [progressHint, setProgressHint] = useState<ProgressHint | null>(null);
+  const progressNotice = !isUsingOfflineData && progressHint && progressHint.articleId === selectedArticleId &&
+    progressHint.articleId === articleDetail?.id && !articleDetail.state.notInterested ? progressHint : null;
+  const receiptsRef = useRef(receipts);
+  useEffect(() => { receiptsRef.current = receipts; }, [receipts]);
+  const onlineOpenAttempts = useRef(new Map<string, object>());
+  const onlineOpenVisit = useRef<{ articleId: string | null; attempted: boolean; failed: boolean }>({
+    articleId: null, attempted: false, failed: false
+  });
   const locallyUpdatedArticleIds = useRef(
     new Set<string>(initialArticleStateOverlay.locallyUpdatedIds)
   );
@@ -570,9 +626,12 @@ export function App() {
   const personalizedDiscoveryRequestId = useRef(0);
   const personalizedDiscoveryRequest = useRef<PersonalizedRelatedRequestContext | null>(null);
   const reconnectInFlight = useRef(false);
-  const serverAvailabilityCheckInFlight = useRef(false);
+  const [sessionNotice, setSessionNotice] = useState<"none" | "expired" | "dismissed">("none");
+  const [resumeFailed, setResumeFailed] = useState(false);
+  const [differentAccount, setDifferentAccount] = useState(false);
   const manualOfflineMode = useRef(false);
   const authSessionVersion = useRef(0);
+  const readerSession = authSessionVersion.current;
   const authSessionInvalidated = useRef(false);
   const offlineReauthenticationScope = useRef<string | null>(null);
   const dismissedOfflinePromptReason = useRef<OfflineModePromptReason | null>(null);
@@ -580,6 +639,8 @@ export function App() {
   const hasScheduledOfflineRefresh = useRef<string | null>(null);
   const offlineTargetRefreshTimer = useRef<number | null>(null);
   const hasLoadedSettingsForSession = useRef(false);
+  const [startingReader, setStartingReader] = useState(false);
+  const deferReaderExtras = startingReader && appPage.type === "reader" && !isUsingOfflineData;
   const hasAppliedDefaultHomeViewForSession = useRef(false);
   const appPageRef = useRef<AppPage>(appPage);
   const appStageRef = useRef<AppStage>(appStage);
@@ -609,6 +670,13 @@ export function App() {
     return diagnosticsByFeedId;
   }, [feedDiagnostics]);
   const currentArticleView = appPage.type === "reader" ? appPage.view : "latest";
+  const selectedArticleIndex = selectedArticleId
+    ? articles.findIndex((article) => article.id === selectedArticleId)
+    : -1;
+  const previousArticleId =
+    selectedArticleIndex > 0 ? (articles[selectedArticleIndex - 1]?.id ?? null) : null;
+  const nextArticleId =
+    selectedArticleIndex >= 0 ? (articles[selectedArticleIndex + 1]?.id ?? null) : null;
   const articlesRef = useRef<ArticleListItem[]>(articles);
   const currentArticleViewRef = useRef<ArticleView>(currentArticleView);
   const articleListScrollKey = useMemo(
@@ -704,6 +772,7 @@ export function App() {
   }
 
   function clearLocalArticleStates() {
+    onlineReaderState.current.discardOpens();
     articleStateById.current.clear();
     locallyUpdatedArticleIds.current.clear();
     clearArticleStateOverlay();
@@ -887,8 +956,15 @@ export function App() {
     setNextArticleCursor(null);
     setPendingArticleAction(null);
     setNotice(null);
+    setProgressHint(null);
+    setSessionNotice("none");
+    setResumeFailed(false);
+    setDifferentAccount(false);
     if (!preserveOfflineSession) {
+      receiptsRef.current.clear();
       authSessionVersion.current += 1;
+      onlineReaderState.current.clear();
+      progressResets.current.clear();
       articleStateVersions.current.clear();
       offlineReauthenticationScope.current = null;
       setOfflineScope(null);
@@ -911,7 +987,11 @@ export function App() {
       hasScheduledOfflineRefresh.current = null;
     }
     hasLoadedSettingsForSession.current = false;
+    setStartingReader(false);
     hasAppliedDefaultHomeViewForSession.current = hasExplicitUrlPageIntent.current;
+    onlineOpenAttempts.current.clear();
+    setFailedOpenId(null);
+    onlineOpenVisit.current = { articleId: null, attempted: false, failed: false };
     openedArticleIds.current.clear();
     ignoredArticleIds.current.clear();
     ignoredArticleQueue.current = [];
@@ -945,6 +1025,19 @@ export function App() {
     [setLocale]
   );
 
+  const publishStartupCounts = useCallback((counts: Awaited<ReturnType<typeof readOfflineCacheCounts>>) => {
+    const version = authSessionVersion.current;
+    const offline = manualOfflineMode.current;
+    setOfflineSummary(counts.summary);
+    startupMark("meter");
+    void counts.measure().then(measured => {
+      startupMark("meter", "end");
+      if (version !== authSessionVersion.current || offline !== manualOfflineMode.current) return;
+      // Never replace a newer refresh, account, pending action or source switch.
+      setOfflineSummary(current => current === counts.summary ? measured : current);
+    }).catch(() => startupMark("meter", "failed"));
+  }, []);
+
   const applyOfflineBootstrap = useCallback(async (
     bootstrap: Awaited<ReturnType<typeof readOfflineBootstrap>>,
     mode: "offline" | "server-unavailable",
@@ -953,10 +1046,15 @@ export function App() {
     if (!bootstrap) return false;
     const { profile, snapshot } = bootstrap;
     const sessionVersion = authSessionVersion.current;
-    const summary = await getOfflineCacheSummary(profile.scopeKey);
+    startupMark("counts");
+    const counts = await readOfflineCacheCounts(profile.scopeKey);
+    startupMark("counts", "end");
+    startupMark("revocation");
     if (await isOfflineScopeRevoked(profile.scopeKey) || sessionVersion !== authSessionVersion.current) {
+      startupMark("revocation", "failed");
       return false;
     }
+    startupMark("revocation", "end");
     setOfflineScope(profile.scopeKey);
     setOfflineProfile(profile);
     setAuthUsername(profile.username);
@@ -967,9 +1065,12 @@ export function App() {
     applySettings(profile.settings ?? defaultAppSettings);
     setIsSettingsLoading(false);
     setLastConnectedAt(profile.lastConnectedAt ?? null);
+    // Cold resume can race an offline offer already reading the cache.
+    offlinePromptRequestId.current += 1;
+    setOfflineModePrompt(null);
     setIsUsingOfflineData(true);
     setOfflineConnectionMode(snapshot ? mode : "empty");
-    setOfflineSummary(summary);
+    publishStartupCounts(counts);
     setAppStage({ type: "reader" });
     const shouldOpenRecommended = (options.coldStart && appPageRef.current.type !== "settings") ||
       !["reader", "settings"].includes(appPageRef.current.type);
@@ -986,7 +1087,7 @@ export function App() {
       );
     }
     return true;
-  }, [applySettings]);
+  }, [applySettings, publishStartupCounts]);
 
   const markServerAvailable = useCallback(() => {
     setIsOffline(false);
@@ -995,25 +1096,31 @@ export function App() {
   }, []);
 
   const offerOfflineMode = useCallback(async (
-    reason: OfflineModePromptReason
+    reason: OfflineModePromptReason,
+    known?: { scopeKey: string; snapshotId: string | null; generatedAt: number | null; availableCount: number }
   ): Promise<boolean> => {
     if (
       isDesktopRuntime() ||
+      offlineReauthenticationScope.current ||
       manualOfflineMode.current ||
       isUsingOfflineData ||
       dismissedOfflinePromptReason.current === reason
     ) {
       return false;
     }
-    const requestId = offlinePromptRequestId.current + 1;
-    offlinePromptRequestId.current = requestId;
+    const requestId = ++offlinePromptRequestId.current;
+    const sessionVersion = authSessionVersion.current;
     try {
-      const bootstrap = await readOfflineBootstrap();
+      const bootstrap = await readOfflineBootstrap(known?.scopeKey);
       if (!bootstrap?.snapshot || requestId !== offlinePromptRequestId.current) return false;
-      const summary = await getOfflineCacheSummary(bootstrap.profile.scopeKey);
-      if (summary.availableCount <= 0 || requestId !== offlinePromptRequestId.current) return false;
-      setOfflineSummary(summary);
-      setOfflineModePrompt({ reason, availableCount: summary.availableCount });
+      const { profile: { scopeKey }, snapshot } = bootstrap;
+      if (snapshot.scopeKey !== scopeKey || snapshot.status !== "active") return false;
+      // Never publish an offer's stale queue or replace a newer cache summary.
+      const availableCount = known?.snapshotId === snapshot.id && known.generatedAt === snapshot.generatedAt
+        ? known.availableCount : await readOfflineAvailableCount(snapshot);
+      if (!availableCount || await isOfflineScopeRevoked(scopeKey) || requestId !== offlinePromptRequestId.current ||
+          sessionVersion !== authSessionVersion.current || manualOfflineMode.current) return false;
+      setOfflineModePrompt({ reason, scopeKey, availableCount });
       return true;
     } catch {
       return false;
@@ -1025,43 +1132,35 @@ export function App() {
     return reason ? offerOfflineMode(reason) : false;
   }, [offerOfflineMode]);
 
-  const checkServerAvailability = useCallback(async (): Promise<boolean> => {
-    if (
-      manualOfflineMode.current ||
-      isUsingOfflineData ||
-      serverAvailabilityCheckInFlight.current
-    ) {
-      return false;
-    }
-    if (isLocalServiceOffline()) {
-      setIsOffline(true);
-      await offerOfflineMode("network-offline");
-      return false;
-    }
-
-    serverAvailabilityCheckInFlight.current = true;
-    try {
-      await withRequestTimeout(AUTH_GATE_REQUEST_TIMEOUT_MS, (signal) =>
-        dibaoApi.getAuthSession(signal)
-      );
-      markServerAvailable();
-      return true;
-    } catch (error) {
-      await offerOfflineModeForError(error);
-      return false;
-    } finally {
-      serverAvailabilityCheckInFlight.current = false;
-    }
-  }, [isUsingOfflineData, markServerAvailable, offerOfflineMode, offerOfflineModeForError]);
+  const requireReaderLogin = useCallback((mismatch = false) => {
+    // Natural expiry is not logout. Keep the scoped cache, revocation watcher
+    // and queue, but never replay them under another account.
+    const resume = offlineReadingEnabled && offlineScope !== null;
+    resetReaderState(resume);
+    offlinePromptRequestId.current += 1;
+    offlineReauthenticationScope.current = resume ? offlineScope : null;
+    setDifferentAccount(mismatch);
+    setOfflineModePrompt(null);
+    setAuthError(!resume ? t.errors.api.signInRequired : mismatch || !offlineSummary.availableCount
+      ? t.offlineReading.sameAccount
+      : t.offlineReading.sessionExpired);
+    setAppStage({ type: "login" });
+  }, [offlineReadingEnabled, offlineScope, offlineSummary.availableCount, resetReaderState, t]);
 
   const handleEnterOfflineMode = useCallback(async () => {
-    if (!offlineModePrompt || isEnteringOfflineMode) return;
-    const reason = offlineModePrompt.reason;
+    const resumeScope = offlineReauthenticationScope.current;
+    if ((!offlineModePrompt && !resumeScope) || isEnteringOfflineMode || isAuthSubmitting) return;
+    const reason = offlineModePrompt?.reason;
     setIsEnteringOfflineMode(true);
-    offlinePromptRequestId.current += 1;
+    const requestId = ++offlinePromptRequestId.current;
     try {
-      const bootstrap = await readOfflineBootstrap();
-      if (!bootstrap?.snapshot) return;
+      const expectedScope = resumeScope ?? offlineModePrompt?.scopeKey;
+      const bootstrap = await readOfflineBootstrap(expectedScope);
+      if (requestId !== offlinePromptRequestId.current || resumeScope !== offlineReauthenticationScope.current) return;
+      if (!bootstrap?.snapshot || bootstrap.profile.scopeKey !== expectedScope) {
+        setOfflineModePrompt(null);
+        return;
+      }
       manualOfflineMode.current = true;
       const activated = await applyOfflineBootstrap(bootstrap, reason === "server-unavailable"
         ? "server-unavailable"
@@ -1072,6 +1171,11 @@ export function App() {
         manualOfflineMode.current = false;
         return;
       }
+      if (resumeScope) {
+        offlineReauthenticationScope.current = null;
+        setSessionNotice("dismissed");
+        setResumeFailed(false);
+      }
       setOfflineModeActive(bootstrap.profile.scopeKey);
       dismissedOfflinePromptReason.current = null;
       setOfflineModePrompt(null);
@@ -1079,7 +1183,7 @@ export function App() {
     } finally {
       setIsEnteringOfflineMode(false);
     }
-  }, [appStage.type, applyOfflineBootstrap, isEnteringOfflineMode, offlineModePrompt]);
+  }, [appStage.type, applyOfflineBootstrap, isAuthSubmitting, isEnteringOfflineMode, offlineModePrompt]);
 
   const handleDismissOfflinePrompt = useCallback(() => {
     if (offlineModePrompt) dismissedOfflinePromptReason.current = offlineModePrompt.reason;
@@ -1094,19 +1198,30 @@ export function App() {
   }, [offlineModePrompt]);
 
   const handleRetryAuthGate = useCallback(() => {
+    startupMark("manual");
+    offlinePromptRequestId.current += 1;
     setAuthError(null);
     setAppStage({ type: "auth-loading" });
     setAuthGateRetryToken((value) => value + 1);
   }, []);
 
   useEffect(() => {
+    if (appStage.type !== "auth-loading" || isEnteringOfflineMode) return;
     let cancelled = false;
+    const gate = startupRequests(AUTH_GATE_REQUEST_TIMEOUT_MS);
     const sessionVersion = authSessionVersion.current;
 
+    const offerOnError = firstOfflineOffer(offerOfflineMode);
     async function loadAuthSession() {
-      if (authSessionInvalidated.current || manualOfflineMode.current || offlineReauthenticationScope.current) return;
+      // Switching data sources changes the offline prompt callbacks. Do not
+      // bootstrap a second session over an already verified reconnect.
+      if (authSessionInvalidated.current ||
+          manualOfflineMode.current || offlineReauthenticationScope.current) return;
       try {
+        startupMark("bootstrap");
         const bootstrap = isDesktopRuntime() ? null : await readOfflineBootstrap();
+        startupMark("bootstrap", "end");
+        if (cancelled || sessionVersion !== authSessionVersion.current) return;
         if (!isDesktopRuntime() && bootstrap?.snapshot && isOfflineModeActive(bootstrap.profile.scopeKey)) {
           manualOfflineMode.current = true;
           if (await applyOfflineBootstrap(bootstrap, "offline", { coldStart: true })) return;
@@ -1114,6 +1229,7 @@ export function App() {
           setOfflineModeActive(null);
         }
       } catch {
+        if (cancelled || sessionVersion !== authSessionVersion.current) return;
         manualOfflineMode.current = false;
         setOfflineModeActive(null);
       }
@@ -1124,34 +1240,47 @@ export function App() {
       for (let attempt = 0; !cancelled; attempt += 1) {
         try {
           if (await hasPendingServerLogout()) {
-            await withRequestTimeout(AUTH_GATE_REQUEST_TIMEOUT_MS, (signal) =>
-              dibaoApi.logout(signal)
-            );
+            if (cancelled || sessionVersion !== authSessionVersion.current || manualOfflineMode.current) return;
+            await gate.run("logout", signal => dibaoApi.logout(signal));
+            if (cancelled || sessionVersion !== authSessionVersion.current) return;
             await clearPendingServerLogout();
           }
-          const session = await withRequestTimeout(AUTH_GATE_REQUEST_TIMEOUT_MS, (signal) =>
+          if (cancelled || sessionVersion !== authSessionVersion.current || manualOfflineMode.current) return;
+          const session = await gate.run("session", (signal) =>
             dibaoApi.getAuthSession(signal)
           );
           if (cancelled || sessionVersion !== authSessionVersion.current) return;
+          startupMark("revocation");
           if (!isDesktopRuntime() && session.authenticated && session.username &&
               await isOfflineScopeRevoked(offlineScopeKey(session.username))) {
+            startupMark("revocation", "failed");
             if (!cancelled && sessionVersion === authSessionVersion.current) invalidateOfflineSession();
             return;
           }
           if (cancelled || sessionVersion !== authSessionVersion.current) return;
           if (!cancelled && !manualOfflineMode.current) {
             manualOfflineMode.current = false;
-            markServerAvailable();
+            offlinePromptRequestId.current += 1;
             const nextStage = stageForAuthSession(session);
+            // A successful session check is not full recovery: respect “keep waiting” through setup.
+            if (nextStage.type === "setup-status-loading") {
+              setIsOffline(false);
+              setOfflineModePrompt(null);
+            } else markServerAvailable();
+            setAuthError(null);
+            startupMark("revocation", "end");
             setAuthUsername(session.authenticated ? session.username : null);
             if (!isDesktopRuntime() && session.authenticated && session.username) {
               try {
-                const profile = await rememberAuthenticatedOfflineSession(session.username);
-                const summary = await getOfflineCacheSummary(profile.scopeKey);
-                if (cancelled || sessionVersion !== authSessionVersion.current) return;
+                const profile = await rememberAuthenticatedOfflineSession(session.username, false,
+                  () => !cancelled && sessionVersion === authSessionVersion.current && !manualOfflineMode.current);
+                startupMark("counts");
+                const counts = await readOfflineCacheCounts(profile.scopeKey);
+                startupMark("counts", "end");
+                if (cancelled || sessionVersion !== authSessionVersion.current || manualOfflineMode.current) return;
                 setOfflineScope(profile.scopeKey);
                 setOfflineProfile(profile);
-                setOfflineSummary(summary);
+                publishStartupCounts(counts);
                 setIsUsingOfflineData(false);
                 setOfflineConnectionMode("online");
                 const connectedAt = Date.now();
@@ -1162,11 +1291,14 @@ export function App() {
               }
             }
             if (cancelled || sessionVersion !== authSessionVersion.current) return;
+            startupMark("revocation");
             if (!isDesktopRuntime() && session.username && await isOfflineScopeRevoked(offlineScopeKey(session.username))) {
+              startupMark("revocation", "failed");
               if (!cancelled && sessionVersion === authSessionVersion.current) invalidateOfflineSession();
               return;
             }
             if (cancelled || sessionVersion !== authSessionVersion.current) return;
+            startupMark("revocation", "end");
             if (nextStage.type === "welcome" || nextStage.type === "login") {
               resetReaderState();
             }
@@ -1175,15 +1307,9 @@ export function App() {
           return;
         } catch (error) {
           if (cancelled || sessionVersion !== authSessionVersion.current || manualOfflineMode.current) return;
-          if (await offerOfflineModeForError(error)) return;
-          if (!cancelled) {
-            setAuthError(
-              attempt >= AUTH_GATE_ERROR_VISIBLE_AFTER_ATTEMPT
-                ? `${t.auth.errors.session} ${userMessageForError(error, t.errors.api)}`
-                : null
-            );
-            setAppStage({ type: "auth-loading" });
-          }
+          // Offering a cache does not select it or suspend this retry loop.
+          offerOnError(error);
+          setAuthError(startupError(error, attempt, "session", t));
           await delay(authGateRetryDelayMs(attempt));
         }
       }
@@ -1193,15 +1319,19 @@ export function App() {
 
     return () => {
       cancelled = true;
+      gate.cancel();
     };
   }, [
+    appStage.type,
+    isEnteringOfflineMode,
     applyOfflineBootstrap,
+    publishStartupCounts,
     authGateRetryToken,
     invalidateOfflineSession,
     markServerAvailable,
-    offerOfflineModeForError,
+    offerOfflineMode,
     resetReaderState,
-    t.auth.errors.session,
+    t.auth.errors,
     t.errors.api
   ]);
 
@@ -1245,30 +1375,68 @@ export function App() {
     };
   }, []);
 
+  // Read the latest account and counts without restarting a request on a cache refresh.
+  const offerSetupCache = useEffectEvent((reason: OfflineModePromptReason) =>
+    offerOfflineMode(reason, authUsername ? {
+      scopeKey: offlineScopeKey(authUsername),
+      snapshotId: offlineProfile?.username === authUsername ? offlineProfile.activeSnapshotId : null,
+      generatedAt: offlineSummary.generatedAt,
+      availableCount: offlineSummary.availableCount
+    } : undefined)
+  );
+
   useEffect(() => {
-    if (appStage.type !== "setup-status-loading") {
+    if (appStage.type !== "setup-status-loading" || isEnteringOfflineMode) {
       return;
     }
 
     let cancelled = false;
 
+    const gate = startupRequests(AUTH_GATE_REQUEST_TIMEOUT_MS);
+    const sessionVersion = authSessionVersion.current;
+    const offerOnError = firstOfflineOffer(reason => offerSetupCache(reason));
     async function loadSetupStatus() {
       setAuthError(null);
 
       for (let attempt = 0; !cancelled; attempt += 1) {
         try {
-          const status = await withRequestTimeout(AUTH_GATE_REQUEST_TIMEOUT_MS, (signal) =>
-            dibaoApi.getSetupStatus(signal)
+          const status = await gate.run("status", (signal) =>
+            dibaoApi.getSetupStatus(signal, true)
           );
+          if (cancelled || manualOfflineMode.current || sessionVersion !== authSessionVersion.current) return;
+          const nextStage = stageForSetupStatus(status);
           if (status.setupCompleted && !status.coreDatabaseMigration?.blocking && !status.derivedDataUpgrade?.blocking) {
-            const settings = await withRequestTimeout(AUTH_GATE_REQUEST_TIMEOUT_MS, signal => dibaoApi.getSettings(signal));
-            if (cancelled || manualOfflineMode.current) return;
+            // Older servers ignore the optional query; keep the separate read for them.
+            const settings = status.settings ?? await gate.run(
+              "settings", signal => dibaoApi.getSettings(signal)
+            );
+            if (cancelled || manualOfflineMode.current || sessionVersion !== authSessionVersion.current) return;
             applySettings(settings);
+            if (nextStage.type === "reader" && !isUsingOfflineData) {
+              startupMark("reader");
+              // Use this authenticated response for the initial route too. Don't
+              // open a recommendation session before resolving a latest home.
+              hasLoadedSettingsForSession.current = true;
+              setIsSettingsLoading(false);
+              setSettingsError(null);
+              if (offlineScope) void updateOfflineProfile(offlineScope, { settings });
+              const page = appPageRef.current;
+              if (!hasAppliedDefaultHomeViewForSession.current && !hasExplicitUrlPageIntent.current &&
+                  page.type === "reader" && page.view !== settings.ui.defaultHomeView) {
+                resetArticleListForPendingQuery();
+                setAppPage({ type: "reader", view: settings.ui.defaultHomeView });
+              }
+              hasAppliedDefaultHomeViewForSession.current = true;
+              if (page.type === "reader") {
+                setIsArticlesLoading(true);
+                setStartingReader(true);
+              }
+            }
           }
           if (!cancelled && !manualOfflineMode.current) {
+            offlinePromptRequestId.current += 1;
             markServerAvailable();
             setDerivedDataUpgrade(status.coreDatabaseMigration ?? status.derivedDataUpgrade ?? null);
-            const nextStage = stageForSetupStatus(status);
             if (nextStage.type === "welcome") {
               resetReaderState();
             }
@@ -1276,16 +1444,14 @@ export function App() {
           }
           return;
         } catch (error) {
-          if (cancelled || manualOfflineMode.current) return;
-          if (await offerOfflineModeForError(error)) return;
-          if (!cancelled) {
-            setAuthError(
-              attempt >= AUTH_GATE_ERROR_VISIBLE_AFTER_ATTEMPT
-                ? `${t.auth.errors.setupStatus} ${userMessageForError(error, t.errors.api)}`
-                : null
-            );
-            setAppStage({ type: "setup-status-loading" });
+          if (cancelled || manualOfflineMode.current || sessionVersion !== authSessionVersion.current) return;
+          if (!isDesktopRuntime() && isSessionChallenge(error)) {
+            requireReaderLogin();
+            return;
           }
+          // Offering a cache does not select it or suspend this retry loop.
+          offerOnError(error);
+          setAuthError(startupError(error, attempt, "setupStatus", t));
           await delay(authGateRetryDelayMs(attempt));
         }
       }
@@ -1295,15 +1461,19 @@ export function App() {
 
     return () => {
       cancelled = true;
+      gate.cancel();
     };
   }, [
     appStage.type,
+    isEnteringOfflineMode,
     authGateRetryToken,
+    isUsingOfflineData,
+    offlineScope,
     applySettings,
     markServerAvailable,
-    offerOfflineModeForError,
+    requireReaderLogin,
     resetReaderState,
-    t.auth.errors.setupStatus,
+    t.auth.errors,
     t.errors.api
   ]);
 
@@ -1348,8 +1518,21 @@ export function App() {
     };
   }, [appStage.type, t.errors.api]);
 
+  // Leave HTTP/1.1 slots for the first selection and its receipt. Start
+  // secondary reads on a fixed deadline even if the list or detail stalls.
   useEffect(() => {
-    if (appStage.type !== "reader" || isUsingOfflineData) {
+    if (!startingReader) return;
+    if (!deferReaderExtras || appStage.type !== "reader") {
+      setStartingReader(false);
+      return;
+    }
+    const timer = window.setTimeout(() => setStartingReader(false),
+      currentArticleView === "recommended" ? 950 : 350);
+    return () => window.clearTimeout(timer);
+  }, [appStage.type, currentArticleView, deferReaderExtras, startingReader]);
+
+  useEffect(() => {
+    if (appStage.type !== "reader" || isUsingOfflineData || deferReaderExtras) {
       return;
     }
 
@@ -1374,7 +1557,7 @@ export function App() {
     return () => {
       cancelled = true;
     };
-  }, [appStage.type, isUsingOfflineData, t.errors.api]);
+  }, [appStage.type, deferReaderExtras, isUsingOfflineData, t.errors.api]);
 
   useEffect(() => {
     appPageRef.current = appPage;
@@ -1628,6 +1811,13 @@ export function App() {
     setIsOfflineCacheRefreshing(true);
     setOfflineCacheError(null);
     try {
+      // A different tab may have changed the cookie since the reader loaded.
+      const session = await withRequestTimeout(AUTH_GATE_REQUEST_TIMEOUT_MS, signal => dibaoApi.getAuthSession(signal));
+      if (sessionVersion !== authSessionVersion.current || manualOfflineMode.current) return emptyOfflineCacheSummary();
+      if (!session.authenticated || !session.username || offlineScopeKey(session.username) !== offlineScope) {
+        requireReaderLogin(session.authenticated);
+        return emptyOfflineCacheSummary();
+      }
       await syncOfflineArticleActions(offlineScope, dibaoApi);
       if (sessionVersion !== authSessionVersion.current) return emptyOfflineCacheSummary();
       const summary = await refreshOfflineSnapshot(offlineScope, dibaoApi);
@@ -1643,7 +1833,7 @@ export function App() {
     } finally {
       if (sessionVersion === authSessionVersion.current) setIsOfflineCacheRefreshing(false);
     }
-  }, [offlineScope, t.errors.api]);
+  }, [offlineScope, requireReaderLogin, t.errors.api]);
 
   const reconnectToServer = useCallback(async (): Promise<boolean> => {
     if (!offlineScope || isLocalServiceOffline()) return false;
@@ -1665,7 +1855,8 @@ export function App() {
         !session.username ||
         offlineScopeKey(session.username) !== offlineScope
       ) {
-        throw new ApiRequestError(401, "AUTH_REQUIRED", "Authentication required");
+        requireReaderLogin(session.authenticated);
+        return false;
       }
       await syncOfflineArticleActions(offlineScope, dibaoApi);
       if (sessionVersion !== authSessionVersion.current) return false;
@@ -1680,28 +1871,28 @@ export function App() {
       }
       if (sessionVersion !== authSessionVersion.current) return false;
       setOfflineSummary(summary);
-      setOfflineConnectionMode(summary.failedActionCount > 0 ? "sync-failed" : "online");
+      if (summary.failedActionCount || summary.pendingActionCount) {
+        setOfflineConnectionMode("sync-failed");
+        setOfflineCacheError(t.offlineReading.summaries.syncFailed);
+        return false;
+      }
+      const connectedAt = Date.now();
+      await updateOfflineProfile(offlineScope, { lastConnectedAt: connectedAt });
+      if (sessionVersion !== authSessionVersion.current) return false;
+      hasScheduledOfflineRefresh.current = offlineScope;
+      setLastConnectedAt(connectedAt);
+      setSessionNotice("none");
+      setOfflineConnectionMode("online");
       manualOfflineMode.current = false;
       setOfflineModeActive(null);
       setIsUsingOfflineData(false);
       markServerAvailable();
-      const connectedAt = Date.now();
-      setLastConnectedAt(connectedAt);
-      await updateOfflineProfile(offlineScope, { lastConnectedAt: connectedAt });
-      if (sessionVersion !== authSessionVersion.current) return false;
       setArticleError(null);
       return true;
     } catch (error) {
       if (sessionVersion !== authSessionVersion.current) return false;
-      if (error instanceof ApiRequestError && error.status === 401) {
-        // Reauthentication hides cached content without deleting this account's action queue.
-        resetReaderState(true);
-        offlineReauthenticationScope.current = offlineScope;
-        manualOfflineMode.current = true;
-        setOfflineModePrompt(null);
-        setOfflineConnectionMode("sync-failed");
-        setAuthError(userMessageForError(error, t.errors.api));
-        setAppStage({ type: "login" });
+      if (isSessionChallenge(error)) {
+        requireReaderLogin();
         return false;
       }
       const summary = await getOfflineCacheSummary(offlineScope).catch(() => emptyOfflineCacheSummary());
@@ -1717,26 +1908,41 @@ export function App() {
       setOfflineCacheError(userMessageForError(error, t.errors.api));
       return false;
     }
-  }, [invalidateOfflineSession, markServerAvailable, offlineScope, resetReaderState, t.errors.api]);
+  }, [invalidateOfflineSession, markServerAvailable, offlineScope, requireReaderLogin, t]);
 
   const retryOfflineSync = useCallback(async () => {
-    if (!offlineScope || isLocalServiceOffline() || reconnectInFlight.current) return;
+    if (!offlineScope || reconnectInFlight.current) return;
+    const resumeScope = offlineReauthenticationScope.current;
+    if (resumeScope && resumeScope !== offlineScope) return;
     const sessionVersion = authSessionVersion.current;
     reconnectInFlight.current = true;
     setIsExitingOfflineMode(true);
+    if (resumeScope) setResumeFailed(true);
     try {
+      if (isLocalServiceOffline()) {
+        setOfflineCacheError(t.offlineReading.exitUnavailable);
+        return;
+      }
       await retryFailedOfflineActions(offlineScope);
       const summary = await getOfflineCacheSummary(offlineScope);
       if (sessionVersion !== authSessionVersion.current) return;
       setOfflineSummary(summary);
-      await reconnectToServer();
+      const connected = await reconnectToServer();
+      if (connected && resumeScope && offlineReauthenticationScope.current === resumeScope) {
+        offlineReauthenticationScope.current = null;
+        authSessionInvalidated.current = false;
+        setResumeFailed(false);
+        setAppStage({ type: "setup-status-loading" });
+      }
+    } catch (error) {
+      if (sessionVersion === authSessionVersion.current) setOfflineCacheError(userMessageForError(error, t.errors.api));
     } finally {
       if (sessionVersion === authSessionVersion.current) {
         reconnectInFlight.current = false;
         setIsExitingOfflineMode(false);
       }
     }
-  }, [offlineScope, reconnectToServer]);
+  }, [offlineScope, reconnectToServer, t]);
 
   useEffect(() => {
     if (!isOffline || isUsingOfflineData) return;
@@ -1744,45 +1950,74 @@ export function App() {
   }, [isOffline, isUsingOfflineData, offerOfflineMode]);
 
   useEffect(() => {
-    if (
-      appStage.type !== "reader" ||
-      isDesktopRuntime() ||
-      isUsingOfflineData ||
-      !offlineReadingEnabled ||
-      !offlineScope ||
-      offlineSummary.availableCount <= 0
-    ) {
-      return;
-    }
-
-    const checkWhenVisible = () => {
-      if (document.visibilityState !== "hidden") {
-        void checkServerAvailability();
-      }
+    if (appStage.type !== "reader" || isDesktopRuntime()) return;
+    const canReadCache = offlineReadingEnabled && offlineScope && offlineSummary.availableCount > 0;
+    let cancelled = false;
+    let checking = false;
+    const sessionVersion = authSessionVersion.current;
+    const current = () => !cancelled && sessionVersion === authSessionVersion.current &&
+      !reconnectInFlight.current && !offlineReauthenticationScope.current &&
+      manualOfflineMode.current === isUsingOfflineData;
+    const expired = () => {
+      if (isUsingOfflineData) setSessionNotice(value => value === "dismissed" ? value : "expired");
+      else requireReaderLogin();
     };
-    const interval = window.setInterval(
-      checkWhenVisible,
-      SERVER_AVAILABILITY_CHECK_INTERVAL_MS
-    );
-
-    window.addEventListener("focus", checkWhenVisible);
-    window.addEventListener("pageshow", checkWhenVisible);
-    document.addEventListener("visibilitychange", checkWhenVisible);
-
+    async function checkServerAvailability() {
+      if (checking || !current()) return;
+      if (isLocalServiceOffline()) {
+        setIsOffline(true);
+        if (!isUsingOfflineData) await offerOfflineMode("network-offline");
+        return;
+      }
+      checking = true;
+      try {
+        const session = await withRequestTimeout(AUTH_GATE_REQUEST_TIMEOUT_MS, signal =>
+          dibaoApi.getAuthSession(signal)
+        );
+        if (!current()) return;
+        if (session.authenticated === false) expired();
+        else if (session.authenticated && session.username) {
+          if (session.username !== authUsername) requireReaderLogin(true);
+          else {
+            setSessionNotice("none");
+            markServerAvailable();
+          }
+        }
+      } catch (error) {
+        if (!current()) return;
+        if (isSessionChallenge(error)) expired();
+        else if (!isUsingOfflineData) await offerOfflineModeForError(error);
+      } finally {
+        checking = false;
+      }
+    }
+    const checkWhenVisible = () => {
+      if (document.visibilityState !== "hidden") void checkServerAvailability();
+    };
+    // A protected request can come from an earlier session. Check the live
+    // cookie rather than treating every 401/403 as a logout or a network loss.
+    window.addEventListener("dibao:session-challenge", checkWhenVisible);
+    if (canReadCache) {
+      window.addEventListener("focus", checkWhenVisible);
+      window.addEventListener("pageshow", checkWhenVisible);
+      window.addEventListener("online", checkWhenVisible);
+      document.addEventListener("visibilitychange", checkWhenVisible);
+      if (isUsingOfflineData) checkWhenVisible();
+    }
+    // No polling or automatic data-source switch while manually offline.
+    const interval = canReadCache && !isUsingOfflineData
+      ? window.setInterval(checkWhenVisible, SERVER_AVAILABILITY_CHECK_INTERVAL_MS) : undefined;
     return () => {
+      cancelled = true;
       window.clearInterval(interval);
+      window.removeEventListener("dibao:session-challenge", checkWhenVisible);
       window.removeEventListener("focus", checkWhenVisible);
       window.removeEventListener("pageshow", checkWhenVisible);
+      window.removeEventListener("online", checkWhenVisible);
       document.removeEventListener("visibilitychange", checkWhenVisible);
     };
-  }, [
-    appStage.type,
-    checkServerAvailability,
-    isUsingOfflineData,
-    offlineReadingEnabled,
-    offlineScope,
-    offlineSummary.availableCount
-  ]);
+  }, [appStage.type, authUsername, isUsingOfflineData, markServerAvailable, offerOfflineMode, offerOfflineModeForError,
+    offlineReadingEnabled, offlineScope, offlineSummary.availableCount, requireReaderLogin]);
 
   useEffect(() => {
     if (
@@ -1884,6 +2119,14 @@ export function App() {
       channel?.close();
     };
   }, [invalidateOfflineSession, isUsingOfflineData, offlineReadingEnabled, offlineScope]);
+
+  const firstRowsRecorded = useRef(false);
+  useEffect(() => {
+    if (appStage.type === "reader" && appPage.type === "reader" && articles.length && !firstRowsRecorded.current) {
+      firstRowsRecorded.current = true;
+      startupMark("firstRows", "end");
+    }
+  }, [appStage.type, appPage.type, articles.length]);
 
   const loadArticles = useCallback(async (
     selection: SourceSelection,
@@ -2041,7 +2284,7 @@ export function App() {
             }
           })
           .catch(() => undefined);
-      }, 300);
+      }, view === "recommended" ? 1250 : 450);
     } catch (error) {
       if (requestVersion !== articleRequestVersion.current) {
         return;
@@ -2197,7 +2440,7 @@ export function App() {
   }, [markServerAvailable, offerOfflineModeForError, t.articles.loadingSlow, t.errors.api]);
 
   useEffect(() => {
-    if (appStage.type !== "reader" || isUsingOfflineData) {
+    if (appStage.type !== "reader" || isUsingOfflineData || deferReaderExtras) {
       return;
     }
 
@@ -2207,7 +2450,7 @@ export function App() {
     }
 
     void Promise.all([loadFeedFolders(), loadFeeds()]);
-  }, [appPage.type, appStage.type, loadFeedDiagnostics, loadFeedFolders, loadFeeds]);
+  }, [appPage.type, appStage.type, deferReaderExtras, isUsingOfflineData, loadFeedDiagnostics, loadFeedFolders, loadFeeds]);
 
   useEffect(() => {
     if (appStage.type !== "reader" || appPage.type !== "reader") {
@@ -2286,6 +2529,10 @@ export function App() {
     }
 
     if (appPage.type === "reader" && currentArticleView === "recommended") {
+      if (deferReaderExtras) {
+        setIsRecommendationStatusLoading(true);
+        return;
+      }
       void loadRecommendationSummaryStatus();
       return;
     }
@@ -2302,6 +2549,7 @@ export function App() {
     appPage.type,
     appStage.type,
     currentArticleView,
+    deferReaderExtras,
     isUsingOfflineData,
     loadRecommendationStatus,
     loadRecommendationSummaryStatus
@@ -2320,6 +2568,7 @@ export function App() {
       return;
     }
 
+    if (deferReaderExtras || (isArticlesLoading && !recommendationSession && !articles.length)) return;
     const input = {
       feedId: selectedFeed?.id ?? null,
       folderId: selectedFolder?.id ?? null,
@@ -2333,66 +2582,73 @@ export function App() {
     setIsRecommendationInventoryLoading(true);
     setRecommendationInventoryError(null);
 
-    void dibaoApi
-      .getRecommendationInventory(input)
-      .then((inventory) => {
-        if (disposed) {
-          return;
-        }
+    // The stream sends the same initial snapshot as GET. Keep one fallback
+    // for missing, stalled or broken streams; never let it replace a newer event.
+    let source: EventSource | undefined;
+    let fallback: AbortController | undefined;
+    let timer: number | undefined;
+    const requestSnapshot = () => {
+      window.clearTimeout(timer);
+      if (disposed || fallback) return;
+      const controller = new AbortController();
+      fallback = controller;
+      void dibaoApi.getRecommendationInventory(input, controller.signal).then(inventory => {
+        if (disposed || controller.signal.aborted) return;
         setRecommendationInventory(inventory);
         setRecommendationInventoryError(null);
-      })
-      .catch((error) => {
-        if (disposed) {
-          return;
-        }
-        setRecommendationInventory(null);
+      }, error => {
+        if (disposed || controller.signal.aborted) return;
         setRecommendationInventoryError(userMessageForError(error, t.errors.api));
-      })
-      .finally(() => {
-        if (!disposed) {
-          setIsRecommendationInventoryLoading(false);
-        }
+      }).finally(() => {
+        if (fallback === controller) fallback = undefined;
+        if (!disposed && !controller.signal.aborted) setIsRecommendationInventoryLoading(false);
       });
-
-    if (typeof EventSource === "undefined") {
-      return () => {
-        disposed = true;
-      };
-    }
-
-    const source = new EventSource(dibaoApi.recommendationInventoryEventsUrl(input));
+    };
+    const disconnected = () => {
+      if (disposed) return;
+      setRecommendationInventoryError(t.recommendationInventory.connectionError);
+      requestSnapshot();
+    };
     const handleInventory = (event: MessageEvent<string>) => {
-      if (disposed) {
-        return;
-      }
+      if (disposed) return;
       try {
         const inventory = JSON.parse(event.data) as RecommendationInventory;
+        window.clearTimeout(timer);
+        fallback?.abort();
+        fallback = undefined;
         setRecommendationInventory(inventory);
         setRecommendationInventoryError(null);
         setIsRecommendationInventoryLoading(false);
       } catch {
-        setRecommendationInventoryError(t.recommendationInventory.connectionError);
+        disconnected();
       }
     };
-    source.addEventListener("inventory", handleInventory as EventListener);
-    source.onerror = () => {
-      if (!disposed) {
-        setIsRecommendationInventoryLoading(false);
-        setRecommendationInventoryError(t.recommendationInventory.connectionError);
+    if (typeof EventSource === "undefined") {
+      requestSnapshot();
+    } else {
+      try {
+        source = new EventSource(dibaoApi.recommendationInventoryEventsUrl(input));
+        source.addEventListener("inventory", handleInventory as EventListener);
+        source.onerror = disconnected;
+        timer = window.setTimeout(requestSnapshot, 750);
+      } catch {
+        requestSnapshot();
       }
-    };
-
+    }
     return () => {
       disposed = true;
-      source.removeEventListener("inventory", handleInventory as EventListener);
-      source.close();
+      window.clearTimeout(timer);
+      fallback?.abort();
+      source?.removeEventListener("inventory", handleInventory as EventListener);
+      source?.close();
     };
   }, [
     appPage.type,
     appStage.type,
     articles.length,
     currentArticleView,
+    deferReaderExtras,
+    isArticlesLoading && !recommendationSession && !articles.length,
     isUsingOfflineData,
     recommendationSession?.consumedThrough,
     recommendationSession?.id,
@@ -2443,22 +2699,25 @@ export function App() {
       setIsSourceDrawerOpen(false);
 
       const currentPage = appPageRef.current;
+      const nextSearchForm = route.page.type === "search" ? searchFormFromLocation() : null;
+      const hasNextSearch =
+        nextSearchForm !== null &&
+        (nextSearchForm.q.trim().length > 0 || isRelatedSearchForm(nextSearchForm));
       if (
         currentPage.type !== route.page.type ||
         (currentPage.type === "reader" &&
           route.page.type === "reader" &&
-          currentPage.view !== route.page.view)
+          currentPage.view !== route.page.view) ||
+        // Back to an empty search starts no replacement request to invalidate the old one.
+        (nextSearchForm !== null && !hasNextSearch)
       ) {
         resetArticleListForPendingQuery();
       }
       setAppPage((current) => (sameAppPage(current, route.page) ? current : route.page));
-      if (route.page.type === "search") {
-        const nextSearchForm = searchFormFromLocation();
+      if (nextSearchForm) {
         setSearchForm(nextSearchForm);
         setSubmittedSearchForm(nextSearchForm);
-        setHasSubmittedSearch(
-          nextSearchForm.q.trim().length > 0 || isRelatedSearchForm(nextSearchForm)
-        );
+        setHasSubmittedSearch(hasNextSearch);
       }
       setSelectedArticleId(route.articleId);
       if (route.page.type === "reader" && supportsQuickFilters(route.page.view)) {
@@ -2504,9 +2763,20 @@ export function App() {
 
   useEffect(() => {
     let cancelled = false;
+    if (onlineOpenVisit.current.articleId !== selectedArticleId) {
+      setFailedOpenId(null);
+      onlineOpenVisit.current = { articleId: selectedArticleId, attempted: false, failed: false };
+    }
+    const visit = onlineOpenVisit.current;
+    const detailController = new AbortController();
+    if (isUsingOfflineData && onlineOpenAttempts.current.size > 0) {
+      onlineOpenAttempts.current.clear();
+      onlineReaderState.current.discardOpens();
+    }
 
     async function loadDetail(articleId: string) {
       const sessionVersion = authSessionVersion.current;
+      const resetVersion = progressResets.current.get(articleId);
       setIsDetailLoading(true);
       setDetailError(null);
       detailExplanationRequestVersion.current += 1;
@@ -2524,7 +2794,49 @@ export function App() {
         articleStateById.current.get(articleId) ??
         listArticle?.state ??
         null;
-      if (!openedArticleIds.current.has(articleId)) {
+      const detailRequest = isUsingOfflineData && offlineScope ? null :
+        withRequestTimeout(ARTICLE_DETAIL_REQUEST_TIMEOUT_MS, signal =>
+          dibaoApi.getArticle(articleId, { signal }), detailController);
+      if (!isUsingOfflineData) {
+        if (openedArticleIds.current.has(articleId)) {
+          visit.attempted = true;
+        } else if (!visit.attempted) {
+          visit.attempted = true;
+          openedArticleIds.current.add(articleId);
+          const tracked = onlineReaderState.current.begin(articleId, knownState, { kind: "open", at: Date.now() });
+          onlineOpenAttempts.current.set(articleId, tracked.receipt);
+          if (tracked.state) applyArticleState(articleId, tracked.state);
+          const ownsAttempt = () => sessionVersion === authSessionVersion.current &&
+            onlineOpenAttempts.current.get(articleId) === tracked.receipt;
+          const stillThisVisit = () => onlineOpenVisit.current === visit && selectedArticleIdRef.current === articleId;
+          void dibaoApi.postArticleAction(articleId, { type: "open", value: true })
+            .then((result) => {
+              if (!ownsAttempt()) return;
+              onlineOpenAttempts.current.delete(articleId);
+              markServerAvailable();
+              const state = onlineReaderState.current.finish(
+                tracked.receipt, articleStateById.current.get(articleId), { kind: "confirmed", state: result.state }
+              );
+              if (state) applyArticleState(articleId, state);
+            }, async (error) => {
+              if (!ownsAttempt()) return;
+              onlineOpenAttempts.current.delete(articleId);
+              openedArticleIds.current.delete(articleId);
+              const state = onlineReaderState.current.finish(
+                tracked.receipt,
+                articleStateById.current.get(articleId),
+                { kind: error instanceof ApiRequestError && error.code === "DATABASE_BUSY" ? "rejected" : "unconfirmed" }
+              );
+              if (state) applyArticleState(articleId, state);
+              if (!stillThisVisit()) return;
+              visit.failed = true;
+              await offerOfflineModeForError(error);
+              if (sessionVersion === authSessionVersion.current && stillThisVisit()) {
+                setFailedOpenId(articleId);
+              }
+            });
+        }
+      } else if (!openedArticleIds.current.has(articleId)) {
         openedArticleIds.current.add(articleId);
         const openedState = knownState ? optimisticOpenedState(knownState) : null;
         if (openedState) applyArticleState(articleId, openedState);
@@ -2564,10 +2876,22 @@ export function App() {
           detail = await getOfflineArticleDetail(offlineScope, articleId);
           if (!detail) throw new Error(t.offlineReading.articleUnavailable);
         } else {
-          detail = await withRequestTimeout(ARTICLE_DETAIL_REQUEST_TIMEOUT_MS, (signal) =>
-            dibaoApi.getArticle(articleId, { signal })
-          );
+          detail = await detailRequest!;
+          if (cancelled || sessionVersion !== authSessionVersion.current) return;
           markServerAvailable();
+          // A page can disappear between the optimistic session overlay and the
+          // server acknowledgement. Never resume at that unverified offset.
+          if (resetVersion === progressResets.current.get(articleId) && receipts.notice(articleId)) {
+            receipts.confirmed(articleId, detail.state);
+            setProgressHint(receipts.notice(articleId));
+            const local = articleStateById.current.get(articleId);
+            if (local && (local.readingProgress !== detail.state.readingProgress || local.read !== detail.state.read)) {
+              applyArticleState(articleId, {
+                ...local, readingProgress: detail.state.readingProgress, read: detail.state.read,
+                interactionStatus: detail.state.interactionStatus
+              });
+            }
+          }
           if (offlineScope) {
             void cacheOnlineArticleDetail(offlineScope, detail).catch(() => undefined);
           }
@@ -2575,14 +2899,19 @@ export function App() {
         const overlayState = locallyUpdatedArticleIds.current.has(articleId)
           ? articleStateById.current.get(articleId)
           : null;
-        const detailWithKnownState = overlayState ? { ...detail, state: overlayState } : detail;
         if (!cancelled) {
-          articleStateById.current.set(articleId, detailWithKnownState.state);
-          setArticleDetail(detailWithKnownState);
-          setArticleActionError(null);
+          const initialOpenState = !isUsingOfflineData && !overlayState
+            ? onlineReaderState.current.receiveInitialDetail(articleId, detail.state)
+            : null;
+          const state = overlayState ?? initialOpenState;
+          if (initialOpenState) applyArticleState(articleId, initialOpenState);
+          articleStateById.current.set(articleId, state ?? detail.state);
+          setArticleDetail(state ? { ...detail, state } : detail);
+          if (!visit.failed) setArticleActionError(null);
           setIsDetailLoading(false);
         }
       } catch (error) {
+        if (cancelled) return;
         if (!isUsingOfflineData) await offerOfflineModeForError(error);
         if (!cancelled) {
           setDetailError(
@@ -2598,6 +2927,8 @@ export function App() {
       }
     }
 
+    setProgressHint(null);
+    if (appStage.type !== "reader") return;
     if (!selectedArticleId) {
       detailExplanationRequestVersion.current += 1;
       setArticleDetail(null);
@@ -2614,8 +2945,11 @@ export function App() {
 
     return () => {
       cancelled = true;
+      detailController.abort();
     };
   }, [
+    appStage.type,
+    receipts,
     currentArticleView,
     detailReloadRevision,
     isUsingOfflineData,
@@ -2655,7 +2989,8 @@ export function App() {
     try {
       const resumeScope = offlineReauthenticationScope.current;
       if (resumeScope && offlineScopeKey(username.trim()) !== resumeScope) {
-        throw new ApiRequestError(401, "AUTH_REQUIRED", "Authentication required");
+        setAuthError(t.offlineReading.sameAccount);
+        return;
       }
       if (mode === "setup") {
         await dibaoApi.setupAuth(username, password, telemetryEnabled, locale);
@@ -2666,14 +3001,8 @@ export function App() {
       await clearPendingServerLogout();
       if (!isCurrentSession()) return;
       if (resumeScope) {
-        const connected = await reconnectToServer();
-        if (!isCurrentSession()) return;
-        if (connected) {
-          offlineReauthenticationScope.current = null;
-          authSessionInvalidated.current = false;
-          setAuthUsername(username.trim());
-          setAppStage({ type: "setup-status-loading" });
-        }
+        setDifferentAccount(false);
+        await retryOfflineSync();
         return;
       }
       try {
@@ -3743,6 +4072,7 @@ export function App() {
         type: "search",
         ...articleQueryFor(submittedSearchForm.sourceSelection),
         q: submittedSearchForm.q.trim(),
+        searchScope: submittedSearchForm.fullText ? "full_text" : "default",
         state: submittedSearchForm.state,
         from: submittedSearchForm.from || null,
         to: submittedSearchForm.to || null
@@ -3915,6 +4245,9 @@ export function App() {
 
   async function handleArticleAction(article: ArticleActionTarget, intent: ArticleActionIntent) {
     const sessionVersion = authSessionVersion.current;
+    if (intent === "notInterested") {
+      progressResets.current.set(article.id, (progressResets.current.get(article.id) ?? 0) + 1);
+    }
     setPendingArticleAction({ articleId: article.id, intent });
     setArticleActionError(null);
     const previousState =
@@ -3928,7 +4261,13 @@ export function App() {
     } else if (shouldDiscardPersonalizedRelated) {
       discardPersonalizedRelated(article.id);
     }
-    const nextState = optimisticStateForArticleAction(intent, previousState);
+    const tracked = !isUsingOfflineData && intent === "favorite"
+      ? onlineReaderState.current.begin(article.id, previousState, {
+          kind: "favorite",
+          value: !previousState.favorited
+        })
+      : null;
+    const nextState = tracked?.state ?? optimisticStateForArticleAction(intent, previousState);
     applyArticleState(article.id, nextState);
     const request = requestForArticleAction(intent, previousState);
 
@@ -3948,7 +4287,14 @@ export function App() {
       );
       if (sessionVersion !== authSessionVersion.current) return;
       markServerAvailable();
-      applyArticleState(article.id, result.state);
+      const confirmedState = tracked ? onlineReaderState.current.finish(
+        tracked.receipt, articleStateById.current.get(article.id), { kind: "confirmed", state: result.state }
+      ) : result.state;
+      if (confirmedState) applyArticleState(article.id, confirmedState);
+      if (intent === "notInterested") {
+        receipts.confirmed(article.id, result.state);
+        setProgressHint(current => current?.articleId === article.id ? null : current);
+      }
       if (shouldLoadPersonalizedRelated) {
         confirmPersonalizedRelatedLike(article.id);
       }
@@ -3959,7 +4305,12 @@ export function App() {
       if (sessionVersion !== authSessionVersion.current) return;
       if (!isUsingOfflineData) await offerOfflineModeForError(error);
       if (sessionVersion !== authSessionVersion.current) return;
-      applyArticleState(article.id, previousState);
+      const restoredState = tracked ? onlineReaderState.current.finish(
+        tracked.receipt,
+        articleStateById.current.get(article.id),
+        { kind: error instanceof ApiRequestError && error.code === "DATABASE_BUSY" ? "rejected" : "unconfirmed" }
+      ) : previousState;
+      if (restoredState) applyArticleState(article.id, restoredState);
       if (shouldLoadPersonalizedRelated) {
         discardPersonalizedRelated(article.id);
       }
@@ -4106,17 +4457,26 @@ export function App() {
     metadata: ReadProgressMetadata,
     options: ReadProgressPostOptions = {}
   ) {
-    const sessionVersion = authSessionVersion.current;
+    const sessionVersion = readerSession;
+    if (sessionVersion !== authSessionVersion.current) return;
+    const resetVersion = progressResets.current.get(articleId);
     const request: ArticleActionRequest = {
       type: "read_progress",
       progress,
-      metadata
+      metadata,
+      clientActionId: options.clientActionId
     };
     const previousState =
       articleStateById.current.get(articleId) ??
       (articleDetail?.id === articleId ? articleDetail.state : null);
+    if (previousState?.notInterested) return;
+    const attempt = isUsingOfflineData ? null : receipts.begin(articleId, progress);
+    let lostResponse = false;
+    const tracked = previousState && !isUsingOfflineData
+      ? onlineReaderState.current.begin(articleId, previousState, { kind: "progress", progress })
+      : null;
     if (previousState) {
-      applyArticleState(articleId, optimisticReadProgressState(previousState, progress));
+      applyArticleState(articleId, tracked?.state ?? optimisticReadProgressState(previousState, progress));
     }
     if (
       progress >= 0.5 &&
@@ -4126,20 +4486,6 @@ export function App() {
       !isExplanationLoading
     ) {
       void refreshArticleExplanation(articleId);
-    }
-
-    if (options.keepalive) {
-      if (isUsingOfflineData && offlineScope && previousState) {
-        void queueOfflineArticleAction({
-          scopeKey: offlineScope,
-          articleId,
-          request,
-          state: optimisticReadProgressState(previousState, progress)
-        });
-        return;
-      }
-      dibaoApi.postArticleActionKeepalive(articleId, request);
-      return;
     }
 
     try {
@@ -4152,14 +4498,45 @@ export function App() {
         });
         return;
       }
-      const result = await dibaoApi.postArticleAction(articleId, request);
-      if (sessionVersion !== authSessionVersion.current) return;
+      const post = () => dibaoApi.postArticleAction(articleId, request);
+      const result = await post().catch(error => {
+        // Only an ambiguous transport failure is retried. A server rejection
+        // (including exhausted lock budget) is never treated as a lost reply.
+        if (!(error instanceof TypeError) || !request.clientActionId ||
+            sessionVersion !== authSessionVersion.current ||
+            resetVersion !== progressResets.current.get(articleId)) throw error;
+        lostResponse = true;
+        return post();
+      });
+      if (sessionVersion !== authSessionVersion.current || resetVersion !== progressResets.current.get(articleId)) return;
+      if (attempt) {
+        receipts.confirmed(articleId, result.state);
+        if (selectedArticleIdRef.current === articleId) setProgressHint(receipts.notice(articleId));
+      }
       markServerAvailable();
-      applyArticleState(articleId, result.state);
+      const confirmedState = tracked ? onlineReaderState.current.finish(
+        tracked.receipt, articleStateById.current.get(articleId), { kind: "confirmed", state: result.state }
+      ) : result.state;
+      if (confirmedState) applyArticleState(articleId, confirmedState);
     } catch (error) {
-      if (!isUsingOfflineData) await offerOfflineModeForError(error);
-      if (options.requireSuccess) throw error;
-      // Automatic reading telemetry should never interrupt the reader surface.
+      if (sessionVersion !== authSessionVersion.current || resetVersion !== progressResets.current.get(articleId)) return;
+      if (attempt) {
+        receipts.failed(attempt, !lostResponse && error instanceof ApiRequestError && error.code === "DATABASE_BUSY");
+        if (selectedArticleIdRef.current === articleId) setProgressHint(receipts.notice(articleId));
+      }
+      if (tracked) {
+        // Completing a read can have a separate follow-up write. An error does
+        // not tell this client that the original progress transaction rolled back.
+        const restoredState = onlineReaderState.current.finish(
+          tracked.receipt, articleStateById.current.get(articleId), { kind: "unconfirmed" }
+        );
+        if (restoredState) applyArticleState(articleId, restoredState);
+      }
+      if (!isUsingOfflineData && sessionVersion === authSessionVersion.current) await offerOfflineModeForError(error);
+      if (!attempt && sessionVersion === authSessionVersion.current && selectedArticleIdRef.current === articleId) {
+        setArticleActionError(userMessageForError(error, t.errors.api));
+      }
+      throw error;
     }
   }
 
@@ -4184,6 +4561,56 @@ export function App() {
     setSelectedArticleId(articleId);
     setIsSourceDrawerOpen(false);
   }
+
+  function toggleSidebar() {
+    setSidebarCollapsed((current) => {
+      const next = !current;
+      try {
+        window.localStorage.setItem(SIDEBAR_COLLAPSED_STORAGE_KEY, next ? "1" : "0");
+      } catch {
+        // A blocked storage backend should not break navigation.
+      }
+      return next;
+    });
+  }
+
+  function focusArticleRow(articleId: string) {
+    window.requestAnimationFrame(() => {
+      const row = document.querySelector<HTMLElement>(
+        `[data-article-id="${CSS.escape(articleId)}"] > a`
+      );
+      if (row?.getClientRects().length) row.focus({ preventScroll: true });
+    });
+  }
+
+  function enterImmersiveReading() {
+    if (!selectedArticleId) return;
+    setImmersiveReading(true);
+    window.requestAnimationFrame(() => {
+      document.getElementById("reader-title")?.focus({ preventScroll: true });
+    });
+  }
+
+  function exitImmersiveReading() {
+    setImmersiveReading(false);
+    if (selectedArticleId) focusArticleRow(selectedArticleId);
+  }
+
+  useEffect(() => {
+    if (!immersiveReading) return;
+    if (!selectedArticleId) {
+      setImmersiveReading(false);
+      return;
+    }
+    function handleEscape(event: KeyboardEvent) {
+      if (event.key !== "Escape" || event.defaultPrevented) return;
+      if (event.target instanceof Element && event.target.closest('[role="dialog"]')) return;
+      event.preventDefault();
+      exitImmersiveReading();
+    }
+    window.addEventListener("keydown", handleEscape);
+    return () => window.removeEventListener("keydown", handleEscape);
+  }, [immersiveReading, selectedArticleId]);
 
   function handleRetryArticleDetail() {
     if (selectedArticleId) {
@@ -4304,7 +4731,14 @@ export function App() {
             unreadOnly
           })
     );
+    const focusId = selectedArticleId;
     clearSelectedArticle();
+    if (focusId && window.matchMedia("(min-width: 768px)").matches) {
+      window.requestAnimationFrame(() => {
+        const origin = document.querySelector<HTMLElement>(`[data-article-id="${CSS.escape(focusId)}"] > a`);
+        if (origin?.getClientRects().length) origin.focus({ preventScroll: true });
+      });
+    }
   }
 
   function handleNavigationClick(event: MouseEvent<HTMLAnchorElement>, item: NavigationItemKey) {
@@ -4387,6 +4821,10 @@ export function App() {
     : null;
   const pwaStatusBanner = (
     <PwaStatusBanner
+      expiredSession={sessionNotice === "expired" && isUsingOfflineData && !isOffline && !isExitingOfflineMode ? {
+        onResume: () => void retryOfflineSync(),
+        onDismiss: () => setSessionNotice("dismissed")
+      } : undefined}
       offlinePrompt={offlineModePrompt}
       isEnteringOfflineMode={isEnteringOfflineMode}
       onApplyUpdate={pwaUpdateApply}
@@ -4520,7 +4958,7 @@ export function App() {
         {pwaStatusBanner}
         <AuthGatePanel
           error={authError}
-          isSubmitting={false}
+          isSubmitting={isEnteringOfflineMode}
           loadingLabel={
             appStage.type === "setup-status-loading" ? t.auth.setupStatusLoading : t.auth.loading
           }
@@ -4546,9 +4984,14 @@ export function App() {
       <main className={styles.authShell}>
         {pwaStatusBanner}
         <AuthGatePanel
-          error={authError}
-          isSubmitting={isAuthSubmitting}
-          mode={appStage.type === "login" ? "login" : "setup"}
+          error={resumeFailed ? isExitingOfflineMode ? null : offlineCacheError ?? t.errors.api.requestFailed : authError}
+          isSubmitting={isAuthSubmitting || isEnteringOfflineMode || isExitingOfflineMode}
+          mode={resumeFailed ? "loading" : appStage.type === "login" ? "login" : "setup"}
+          loadingLabel={isExitingOfflineMode ? t.offlineReading.exitingMode : t.offlineReading.resumeFailed}
+          retryLoadingLabel={t.offlineReading.retry}
+          onRetryLoading={() => void retryOfflineSync()}
+          onKeepReading={offlineReauthenticationScope.current && !differentAccount && offlineReadingEnabled &&
+            offlineSummary.availableCount > 0 ? () => void handleEnterOfflineMode() : undefined}
           onTelemetryEnabledChange={handleTelemetryEnabledChange}
           onSubmit={handleAuthSubmit}
           telemetryEnabled={telemetryEnabled}
@@ -4632,9 +5075,17 @@ export function App() {
   }
 
   return (
-    <main className={styles.shell}>
+    <main
+      className={classNames(
+        styles.shell,
+        sidebarCollapsed ? styles.shellSidebarCollapsed : null,
+        immersiveReading ? styles.shellImmersive : null
+      )}
+      data-immersive-reading={immersiveReading ? "true" : "false"}
+      data-sidebar-collapsed={sidebarCollapsed ? "true" : "false"}
+    >
       {pwaStatusBanner}
-      <aside className={styles.sidebar} aria-label={t.navigation.ariaLabel}>
+      <aside className={styles.sidebar} aria-label={t.navigation.ariaLabel} data-testid="app-sidebar">
         <div className={styles.brand}>
           <img alt="" className={styles.brandMark} src="/logo-64.png" />
           <span>
@@ -4642,6 +5093,28 @@ export function App() {
             <small>{t.common.brandSubtitle}</small>
           </span>
         </div>
+        <button
+          aria-label={
+            sidebarCollapsed ? t.navigation.expandSidebar : t.navigation.collapseSidebar
+          }
+          aria-pressed={sidebarCollapsed}
+          className={styles.sidebarToggle}
+          data-testid="sidebar-toggle"
+          onClick={toggleSidebar}
+          title={sidebarCollapsed ? t.navigation.expandSidebar : t.navigation.collapseSidebar}
+          type="button"
+        >
+          <svg aria-hidden="true" focusable="false" viewBox="0 0 24 24" width="18" height="18">
+            <path
+              d={sidebarCollapsed ? "m9 5 7 7-7 7" : "m15 5-7 7 7 7"}
+              fill="none"
+              stroke="currentColor"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+              strokeWidth="1.8"
+            />
+          </svg>
+        </button>
         <nav className={styles.nav}>
           {navigationItems.map((item) => {
             const navigationPage = pageForNavigationItem(item);
@@ -4940,14 +5413,14 @@ export function App() {
           >
             <SearchResultsPanel
               articleError={articleError}
-              articleLoadingNotice={articleLoadingNotice}
+              articleLoadingNotice={hasSubmittedSearch ? articleLoadingNotice : null}
               articles={articles}
               feedFolders={feedFolders}
               feeds={feeds}
               form={searchForm}
               hasSubmitted={hasSubmittedSearch}
               infiniteArticleLoading={appSettings.behavior.infiniteArticleLoading}
-              isArticlesLoading={isArticlesLoading}
+              isArticlesLoading={hasSubmittedSearch && isArticlesLoading}
               isMarkingScopeRead={isMarkingScopeRead}
               isLoadingMore={isLoadingMoreArticles}
               loadMoreError={loadMoreError}
@@ -4975,6 +5448,8 @@ export function App() {
 
             <ArticleDetailPanel
               actionError={articleActionError}
+              openFailed={!isUsingOfflineData && failedOpenId === selectedArticleId && selectedArticleId !== null}
+              progressNotice={progressNotice}
               article={articleDetail}
               articleView={
                 submittedSearchForm.sort === "recommended" ? "recommended" : currentArticleView
@@ -5003,6 +5478,12 @@ export function App() {
               onSelectDiscoveryArticle={handleSelectArticle}
               onReadProgress={handleReadProgress}
               onRetryDetail={handleRetryArticleDetail}
+              onEnterImmersive={enterImmersiveReading}
+              onExitImmersive={exitImmersiveReading}
+              immersive={immersiveReading}
+              onNavigateArticle={handleSelectArticle}
+              previousArticleId={previousArticleId}
+              nextArticleId={nextArticleId}
               pendingAction={
                 articleDetail && pendingArticleAction?.articleId === articleDetail.id
                   ? pendingArticleAction.intent
@@ -5125,6 +5606,8 @@ export function App() {
 
             <ArticleDetailPanel
               actionError={articleActionError}
+              openFailed={!isUsingOfflineData && failedOpenId === selectedArticleId && selectedArticleId !== null}
+              progressNotice={progressNotice}
               article={articleDetail}
               articleView={currentArticleView}
               detailError={detailError}
@@ -5151,6 +5634,12 @@ export function App() {
               onSelectDiscoveryArticle={handleSelectArticle}
               onReadProgress={handleReadProgress}
               onRetryDetail={handleRetryArticleDetail}
+              onEnterImmersive={enterImmersiveReading}
+              onExitImmersive={exitImmersiveReading}
+              immersive={immersiveReading}
+              onNavigateArticle={handleSelectArticle}
+              previousArticleId={previousArticleId}
+              nextArticleId={nextArticleId}
               pendingAction={
                 articleDetail && pendingArticleAction?.articleId === articleDetail.id
                   ? pendingArticleAction.intent

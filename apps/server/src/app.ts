@@ -1,7 +1,9 @@
+import { installArticleListTiming } from "./article-list-timing.js";
 import { randomBytes, timingSafeEqual } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, statSync } from "node:fs";
 import { basename, dirname, extname, isAbsolute, resolve, sep } from "node:path";
 import { performance } from "node:perf_hooks";
+import { setImmediate as yieldReader } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import Fastify, {
   type FastifyInstance,
@@ -13,6 +15,7 @@ import {
   BASE_RANK_CONTEXT,
   getSqliteVecVersion,
   openDatabase,
+  openReadSnapshot,
   SqliteAppSettingsRepository,
   SqliteArticleActionRepository,
   SqliteArticleRepository,
@@ -75,6 +78,7 @@ import {
   serializeSessionCookie
 } from "./auth-cookie.js";
 import { AuthService, AuthServiceError } from "./auth-service.js";
+import { ReaderWrite } from "./reader-write.js";
 import { isSqliteBusyError } from "./sqlite-errors.js";
 import { ArticleRetentionService } from "./article-retention-service.js";
 import {
@@ -135,6 +139,7 @@ import {
   writeForegroundActivitySignal
 } from "./foreground-activity.js";
 import { FullContentExtractionService } from "./full-content-extraction-service.js";
+import { navigationHint, navigationRemaining, readerMarker } from "./reader-priority.js";
 import type { HostnameResolver } from "./controlled-fetch.js";
 import {
   InterestClusterLabelService,
@@ -190,6 +195,8 @@ import { ProfileRebuildService } from "./profile-rebuild-service.js";
 import {
   RankingRecalculateJobService,
   RANKING_RECALCULATE_JOB_TYPE,
+  VECTOR_RANK_DEFER_MS,
+  VECTOR_RANK_PRIORITY,
   RANKING_RECALCULATE_REFRESH_DELAY_MS
 } from "./ranking-job-service.js";
 import {
@@ -521,6 +528,7 @@ const ARTICLE_EXPLANATION_CACHE_MAX_ENTRIES = 500;
 const RECOMMENDATION_SESSION_TTL_MS = 24 * 60 * 60_000;
 const RECOMMENDATION_SESSION_MAX_ITEMS = 1_000;
 const WAL_MAINTENANCE_INTERVAL_MS = 5 * 60_000;
+const MAX_READER_PIPELINE_FOREGROUND_DEFER_MS = 2 * 60_000;
 const WAL_MAINTENANCE_MIN_BYTES = 16 * 1024 * 1024;
 
 type BuildServerOptions = {
@@ -537,6 +545,7 @@ type BuildServerOptions = {
   authMaxFailedLoginAttempts?: number;
   authLoginLockoutMs?: number;
   backgroundJobs?: boolean;
+  dedicatedBackgroundWorker?: boolean;
   feedRefreshIntervalMs?: number;
   retentionCleanupIntervalMs?: number;
   jobHistoryCleanupIntervalMs?: number;
@@ -589,13 +598,15 @@ export function buildServer(options: BuildServerOptions = {}) {
   const articles = new SqliteArticleRepository(db);
   const readerCommandEvents = new SqliteReaderCommandEventRepository(db);
   const embeddings = new SqliteEmbeddingRepository(db);
-  const articleActions = new SqliteArticleActionRepository(db);
+  const articleActions = new SqliteArticleActionRepository(db, { online: true });
+  const readerWrite = new ReaderWrite(db);
   const rankings = new SqliteRankingRepository(db);
   const profiles = new SqliteProfileRepository(db);
   const vectorStore = new SqliteVecVectorStore(db);
   const app = Fastify({
     logger: options.logger ?? true
   });
+  const markList = installArticleListTiming(app);
   const desktopRuntimeToken = options.desktopRuntimeToken ?? process.env.DIBAO_DESKTOP_RUNTIME_TOKEN;
   if (desktopRuntimeToken) {
     app.addHook("onRequest", async (request, reply) => {
@@ -686,6 +697,8 @@ export function buildServer(options: BuildServerOptions = {}) {
   attachServerTelemetryErrorHandler(app);
   const rankingService = new RecommendationRankingService({
     db,
+    workerReaderMarker: options.dedicatedBackgroundWorker
+      ? readerMarker(process.env.DIBAO_READER_WRITER_SCOPE) : undefined,
     embeddings,
     profiles,
     rankings,
@@ -805,6 +818,7 @@ export function buildServer(options: BuildServerOptions = {}) {
   const rankingJobService = new RankingRecalculateJobService({
     jobs,
     ranking: rankingService,
+    mergeVectorRank: options.dedicatedBackgroundWorker ? jobs.mergeVectorRank.bind(jobs) : undefined,
     now: options.now
   });
   const behaviorProjectionJobService = new BehaviorProjectionJobService({
@@ -924,7 +938,27 @@ export function buildServer(options: BuildServerOptions = {}) {
     vectorStore,
     now: options.now
   });
+  const feedWriterMarker = options.dedicatedBackgroundWorker
+    ? readerMarker(process.env.DIBAO_READER_WRITER_SCOPE) : undefined;
+  const entryMarker = !backgroundJobs && readerMarker(process.env.DIBAO_READER_WRITER_SCOPE);
+  if (entryMarker) {
+    const notify = navigationHint(entryMarker);
+    app.addHook("onRequest", async (request) => {
+      if (request.method === "GET" && request.headers["sec-fetch-dest"] === "document" &&
+          request.routeOptions.url === "/*") notify();
+    });
+  }
   const feedRefreshService = new FeedRefreshService({
+    navigationRemaining: feedWriterMarker ? () => navigationRemaining(feedWriterMarker) : undefined,
+    readerWaiting: feedWriterMarker ? () => {
+      try {
+        const marker = statSync(feedWriterMarker, { throwIfNoEntry: false });
+        const age = marker ? Date.now() - marker.mtimeMs : Infinity;
+        return age >= -1 && age <= 500;
+      } catch {
+        return false; // Scheduling hint only, including after HTTP process failure.
+      }
+    } : undefined,
     db,
     feeds,
     articles,
@@ -1005,7 +1039,13 @@ export function buildServer(options: BuildServerOptions = {}) {
   });
   const articleActionService = new ArticleActionService({
     actions: articleActions,
-    behaviorProjectionJobs: behaviorProjectionJobService,
+    behaviorProjectionJobs: {
+      enqueueProjection: () => {
+        const job = behaviorProjectionJobService.enqueueProjection();
+        if (!backgroundJobs) drainBackgroundJobs();
+        return job;
+      }
+    },
     recommendationMemory: recommendationMemoryService,
     maintenance: {
       enqueueStrongActionMaintenance: (now) => {
@@ -1048,8 +1088,7 @@ export function buildServer(options: BuildServerOptions = {}) {
         return results;
       }
     },
-    removeReadLaterOnReadComplete: () =>
-      settingsService.getSettings().behavior.removeReadLaterOnReadComplete,
+    removeReadLaterOnReadComplete: () => settingsService.getRemoveReadLaterOnReadComplete(),
     now: options.now
   });
   const feedManagementService = new FeedManagementService({
@@ -1104,12 +1143,9 @@ export function buildServer(options: BuildServerOptions = {}) {
   const recommendationInventorySubscribers = new Map<
     number,
     {
-      input: ArticleListInput;
-      loadedCount: number;
-      recommendationSessionPosition: number;
-      send: (payload: RecommendationInventoryResponse) => void;
+      refresh: (reason: string) => Promise<void>;
       heartbeat: () => void;
-      close: () => void;
+      close: () => Promise<void>;
     }
   >();
 
@@ -1187,6 +1223,9 @@ export function buildServer(options: BuildServerOptions = {}) {
     pollIntervalMs: options.jobRunnerIntervalMs,
     retryDelayMs: options.jobRetryDelayMs,
     maxJobsPerDrain: options.jobRunnerMaxJobsPerDrain,
+    reservedJobType: RANKING_RECALCULATE_JOB_TYPE,
+    reserveEmbeddingSlot: options.dedicatedBackgroundWorker,
+    nextReaderJobAt: options.dedicatedBackgroundWorker ? () => jobs.nextReaderJobAt() : undefined,
     onEvent: (event) => {
       app.log.info(jobRunnerEventLog(event), "job.runner");
       if (
@@ -1207,13 +1246,28 @@ export function buildServer(options: BuildServerOptions = {}) {
         quietWindowMs: foregroundQuietWindowMs,
         signalPath: foregroundSignalPath
       });
-      return deferUntil
-        ? {
-            run: false,
-            deferUntil,
-            reason: `Deferred ${job.type} until foreground quiet window ends`
-          }
-        : { run: true };
+      if (!deferUntil) {
+        return { run: true };
+      }
+
+      // Feed ingestion and canonical ranking are essential to the test/deployed
+      // reader, not optional maintenance. In the separate worker only, bound
+      // foreground deferral. The HTTP event loop must never run an overdue heavy
+      // job just because users kept reading; standalone keeps the quiet gate.
+      const deadline = options.dedicatedBackgroundWorker &&
+        (job.type === RANKING_RECALCULATE_JOB_TYPE || job.type === "feed_refresh" ||
+          job.type === BEHAVIOR_EVENT_PROJECT_JOB_TYPE || job.type === "embedding_generate")
+        ? job.createdAt + (job.type === RANKING_RECALCULATE_JOB_TYPE && job.priority === VECTOR_RANK_PRIORITY
+          ? VECTOR_RANK_DEFER_MS : MAX_READER_PIPELINE_FOREGROUND_DEFER_MS)
+        : Number.POSITIVE_INFINITY;
+      if (now >= deadline) {
+        return { run: true };
+      }
+      return {
+        run: false,
+        deferUntil: Math.min(deferUntil, deadline),
+        reason: `Deferred ${job.type} for foreground activity`
+      };
     },
     onError: (error) => app.log.error(error)
   });
@@ -1405,11 +1459,23 @@ export function buildServer(options: BuildServerOptions = {}) {
     return sendApiError(reply, 500, "INTERNAL_ERROR", "Internal server error");
   });
 
+  // Cold reader loads can deliver a whole burst of list and recommendation
+  // requests in one poll. Admit one of those per turn so sockets carrying a
+  // detail or action can reach the same auth and upgrade gates between scans.
+  const readerScans = new Set([
+    "/api/articles", "/api/recommendation/status", "/api/recommendation/exposures",
+    "/api/feeds", "/api/feed-folders", "/api/plugins",
+    "/api/recommendation/inventory", "/api/recommendation/inventory/events"
+  ]);
+  let nextScan = Promise.resolve();
   app.addHook("preHandler", async (request, reply) => {
+    markList(request, "pre");
     const pathname = parseRequestPathname(request.url);
     const apiRequest = isApiPath(pathname) || isApiRoutePath(request.routeOptions.url);
+    markList(request, "signal");
     recordForegroundApiActivity(request, pathname);
 
+    markList(request, "sigEnd");
     if (apiRequest) {
       reply.header("Cache-Control", "no-store");
       if (isUnsafeMethod(request.method) && !isTrustedBrowserWriteRequest(request)) {
@@ -1430,19 +1496,29 @@ export function buildServer(options: BuildServerOptions = {}) {
       return;
     }
 
+    markList(request, "queue");
+    if (readerScans.has(request.routeOptions.url ?? "")) {
+      nextScan = nextScan.then(async () => {
+        await yieldReader();
+        await readerWrite.beforeScan();
+      });
+      await nextScan;
+    }
+    markList(request, "auth");
     const token = readSessionCookie(request.headers.cookie);
     if (!authService.authenticate(token)) {
       return sendApiError(reply, 401, "UNAUTHORIZED", "Authentication required");
     }
 
-    if (
-      (coreDatabaseMigrationService.isBlocking() || derivedDataUpgradeService.isBlocking()) &&
-      !isUpgradeAllowedRoute(request.method, request.routeOptions.url)
-    ) {
-      const isCoreMigrationBlocking = coreDatabaseMigrationService.isBlocking();
-      const status = isCoreMigrationBlocking
-        ? coreDatabaseMigrationService.getStatus()
-        : derivedDataUpgradeService.getStatus();
+    // Setup reports the live upgrade state itself. Never share a scan across
+    // requests: the worker can change the index or the contract at any time.
+    markList(request, "gates");
+    if (isUpgradeAllowedRoute(request.method, request.routeOptions.url)) return;
+    const core = coreDatabaseMigrationService.getStatus();
+    const status = core.blocking ? core : derivedDataUpgradeService.getStatus();
+    markList(request, "gateEnd");
+    if (status.blocking) {
+      const isCoreMigrationBlocking = core.blocking;
       return sendApiError(
         reply,
         423,
@@ -1486,58 +1562,73 @@ export function buildServer(options: BuildServerOptions = {}) {
     );
   }
 
-  function getRecommendationInventoryResponse(
+  async function getRecommendationInventoryResponse(
     input: ArticleListInput,
     loadedCount: number,
-    recommendationSessionPosition: number
-  ): RecommendationInventoryResponse {
+    recommendationSessionPosition: number,
+    signal?: AbortSignal
+  ): Promise<RecommendationInventoryResponse> {
     const now = options.now?.() ?? Date.now();
-    const inventory = articles.getRecommendedInventory({
+    const query = {
       ...input,
-      view: "recommended",
+      view: "recommended" as const,
       includeUnreadCount: false,
       rankContext: rankingService.getActiveRankContext()
-    });
-    const rankingJob = {
-      queued: jobs.countByTypeAndStatus(RANKING_RECALCULATE_JOB_TYPE, "queued"),
-      running: jobs.countByTypeAndStatus(RANKING_RECALCULATE_JOB_TYPE, "running")
     };
-    const sessionInventory = input.recommendationSessionId
-      ? articles.getRecommendedSessionInventory({
-          sessionId: input.recommendationSessionId,
-          afterPosition: recommendationSessionPosition,
-          filters: input,
-          now
-        })
-      : null;
-    return mapRecommendationInventory(
-      inventory,
-      loadedCount,
-      rankingJob,
-      now,
-      sessionInventory,
-      recommendationSessionPosition
-    );
+    function response(inventory: RecommendedArticleInventory, source: SqliteArticleRepository, queue: SqliteJobRepository) {
+      const rankingJob = {
+        queued: queue.countByTypeAndStatus(RANKING_RECALCULATE_JOB_TYPE, "queued"),
+        running: queue.countByTypeAndStatus(RANKING_RECALCULATE_JOB_TYPE, "running")
+      };
+      const session = input.recommendationSessionId
+        ? source.getRecommendedSessionInventory({
+            sessionId: input.recommendationSessionId,
+            afterPosition: recommendationSessionPosition,
+            filters: input,
+            now
+          })
+        : null;
+      return mapRecommendationInventory(inventory, loadedCount, rankingJob, now, session, recommendationSessionPosition);
+    }
+    if (!canReadInSlices(db)) {
+      return db.transaction(() => response(articles.getRecommendedInventory(query), articles, jobs))();
+    }
+    const reader = openReadSnapshot(db.name);
+    try {
+      reader.exec("BEGIN");
+      const source = new SqliteArticleRepository(reader);
+      const counter = source.createRecommendedInventoryCounter(query);
+      await scanArticleRows(reader, counter, readerWrite, signal);
+      return response(counter.result(), source, new SqliteJobRepository(reader));
+    } finally {
+      reader.close();
+    }
   }
 
   function resolveRecommendationSession(
     input: ArticleListInput,
-    scopeKey: string
+    scopeKey: string,
+    mark: (stage: string) => void
   ): { sessionId: string; resetCursor: boolean } {
     const now = options.now?.() ?? Date.now();
+    mark("context2");
     const activeRankContext = rankingService.getActiveRankContext();
+    mark("resolveId");
     const requestedSessionId =
       input.recommendationSessionId ??
       (input.cursor?.type === "recommended_session" ? input.cursor.sessionId : undefined);
     if (requestedSessionId) {
+      mark("find");
       const existing = articles.findRecommendedSession(requestedSessionId, now);
       if (existing?.scopeKey === scopeKey) {
+        mark("inventory");
         const sessionInventory = articles.getRecommendedSessionInventory({
           sessionId: existing.id,
           afterPosition: -1,
           filters: input,
           now
         });
+        mark("eligible");
         if ((sessionInventory?.eligibleCount ?? 0) > 0) {
           return { sessionId: existing.id, resetCursor: false };
         }
@@ -1561,8 +1652,10 @@ export function buildServer(options: BuildServerOptions = {}) {
       }
     }
 
-    const created = articles.createRecommendedSession({
+    mark("create");
+    const created = readerWrite.createSession(() => articles.createRecommendedSession({
       ...input,
+      markSessionStage: mark,
       id: `rec_session_${randomBytes(10).toString("hex")}`,
       rankContext: activeRankContext,
       scopeKey,
@@ -1571,7 +1664,8 @@ export function buildServer(options: BuildServerOptions = {}) {
       expiresAt: now + RECOMMENDATION_SESSION_TTL_MS,
       cursor: undefined,
       recommendationSessionId: undefined
-    });
+    }));
+    mark("created");
     return { sessionId: created.id, resetCursor: true };
   }
 
@@ -1592,17 +1686,7 @@ export function buildServer(options: BuildServerOptions = {}) {
       return;
     }
     for (const subscriber of recommendationInventorySubscribers.values()) {
-      try {
-        subscriber.send(
-          getRecommendationInventoryResponse(
-            subscriber.input,
-            subscriber.loadedCount,
-            subscriber.recommendationSessionPosition
-          )
-        );
-      } catch (error) {
-        app.log.warn({ error, reason }, "recommendation.inventory.broadcast_failed");
-      }
+      void subscriber.refresh(reason);
     }
   }
 
@@ -1799,7 +1883,7 @@ export function buildServer(options: BuildServerOptions = {}) {
   }
 
   app.addHook("preClose", async () => {
-    for (const subscriber of recommendationInventorySubscribers.values()) subscriber.close();
+    await Promise.all(Array.from(recommendationInventorySubscribers.values(), subscriber => subscriber.close()));
   });
 
   app.addHook("onClose", async () => {
@@ -1966,7 +2050,7 @@ export function buildServer(options: BuildServerOptions = {}) {
     }
   });
 
-  function currentSetupStatus() {
+  function currentSetupStatus(useExistence = false) {
     const coreMigrationStatus = coreDatabaseMigrationService.getStatus();
     if (coreMigrationStatus.blocking) {
       return {
@@ -1981,7 +2065,9 @@ export function buildServer(options: BuildServerOptions = {}) {
       };
     }
 
-    const hasFeeds = feeds.list().length > 0;
+    const hasFeeds = useExistence
+      ? db.prepare("select 1 from feeds where deleted_at is null limit 1").get() !== undefined
+      : feeds.list().length > 0;
     const sourcesCompleted = hasFeeds || settings.getJson("setup.sources.completed") === true;
     return {
       data: getSetupStatus(
@@ -2000,7 +2086,16 @@ export function buildServer(options: BuildServerOptions = {}) {
     };
   }
 
-  app.get("/api/setup/status", async () => currentSetupStatus());
+  app.get<{ Querystring: { includeSettings?: string } }>("/api/setup/status", async (request) => {
+    const { data } = currentSetupStatus(true);
+    // This route is authenticated but also available during upgrades. Only
+    // combine the two reads after both live upgrade checks have cleared.
+    if (request.query.includeSettings === "true" && data.setupCompleted &&
+        !data.coreDatabaseMigration?.blocking && !data.derivedDataUpgrade?.blocking) {
+      return { data: { ...data, settings: settingsService.getSettings() } };
+    }
+    return { data };
+  });
   app.post("/api/setup/sources/skip", async () => {
     settings.setJson("setup.sources.completed", true, options.now?.() ?? Date.now());
     return currentSetupStatus();
@@ -2283,13 +2378,23 @@ export function buildServer(options: BuildServerOptions = {}) {
         return sendApiError(reply, 400, "VALIDATION_ERROR", parsed.message, parsed.details);
       }
 
-      return {
-        data: getRecommendationInventoryResponse(
-          parsed.input,
-          parsed.loadedCount,
-          parsed.recommendationSessionPosition
-        )
-      };
+      // A late first SSE snapshot cancels the browser's fallback GET. Stop
+      // scanning the private snapshot as soon as its response socket closes.
+      const controller = new AbortController();
+      const stop = () => controller.abort();
+      if (reply.raw.destroyed) return;
+      reply.raw.once("close", stop);
+      try {
+        return {
+          data: await getRecommendationInventoryResponse(
+            parsed.input, parsed.loadedCount, parsed.recommendationSessionPosition, controller.signal
+          )
+        };
+      } catch (error) {
+        if (!controller.signal.aborted || error !== controller.signal.reason) throw error;
+      } finally {
+        reply.raw.off("close", stop);
+      }
     }
   );
 
@@ -2301,15 +2406,36 @@ export function buildServer(options: BuildServerOptions = {}) {
         return sendApiError(reply, 400, "VALIDATION_ERROR", parsed.message, parsed.details);
       }
 
+      if (reply.raw.destroyed) return;
       const subscriberId = recommendationInventorySubscriberId + 1;
       recommendationInventorySubscriberId = subscriberId;
       let closed = false;
+      const controller = new AbortController();
+      let pending = Promise.resolve();
+      // Keep initial and subsequent snapshots ordered, even across many yields.
+      function refresh(reason: string): Promise<void> {
+        pending = pending.then(async () => {
+          if (closed || !parsed.ok) return;
+          send(await getRecommendationInventoryResponse(
+            parsed.input, parsed.loadedCount, parsed.recommendationSessionPosition, controller.signal
+          ));
+        }).catch((error) => {
+          if (closed && error === controller.signal.reason) return;
+          app.log.warn({ error, reason }, "recommendation.inventory.broadcast_failed");
+          if (!closed) {
+            removeSubscriber();
+            reply.raw.end();
+          }
+        });
+        return pending;
+      }
 
       function removeSubscriber(): void {
         if (closed) {
           return;
         }
         closed = true;
+        controller.abort();
         recommendationInventorySubscribers.delete(subscriberId);
         if (
           recommendationInventorySubscribers.size === 0 &&
@@ -2353,24 +2479,16 @@ export function buildServer(options: BuildServerOptions = {}) {
       });
       request.raw.on("close", removeSubscriber);
       recommendationInventorySubscribers.set(subscriberId, {
-        input: parsed.input,
-        loadedCount: parsed.loadedCount,
-        recommendationSessionPosition: parsed.recommendationSessionPosition,
-        send,
+        refresh,
         heartbeat,
         close: () => {
           removeSubscriber();
           reply.raw.end();
+          return pending;
         }
       });
       ensureRecommendationInventoryHeartbeat();
-      send(
-        getRecommendationInventoryResponse(
-          parsed.input,
-          parsed.loadedCount,
-          parsed.recommendationSessionPosition
-        )
-      );
+      void refresh("initial");
     }
   );
 
@@ -2388,8 +2506,26 @@ export function buildServer(options: BuildServerOptions = {}) {
         );
       }
 
+      // A dismissed reader should not finish scanning the entire archive in
+      // the background. As with inventory, discard only an abandoned read.
+      let snapshot;
+      if (includeClusterItems === false && canReadInSlices(db)) {
+        if (reply.raw.destroyed) return;
+        const controller = new AbortController();
+        const stop = () => controller.abort();
+        reply.raw.once("close", stop);
+        try {
+          snapshot = await readCoverageSnapshot(db.name, readerWrite, controller.signal);
+        } catch (error) {
+          if (controller.signal.aborted && error === controller.signal.reason) return;
+          throw error;
+        } finally {
+          reply.raw.off("close", stop);
+        }
+      }
       return {
         data: getRecommendationStatus({
+          snapshot,
           db,
           embeddings,
           profiles,
@@ -2962,9 +3098,21 @@ export function buildServer(options: BuildServerOptions = {}) {
       input.enabled = enabled;
     }
 
-    return {
-      data: feeds.list(input).map(mapFeed)
-    };
+    if (!canReadInSlices(db)) return { data: feeds.listForReader(input).map(mapFeed) };
+    const snapshot = openReadSnapshot(db.name);
+    try {
+      snapshot.exec("BEGIN");
+      const data: ReturnType<typeof mapFeed>[] = [];
+      for (const batch of new SqliteFeedRepository(snapshot).readerBatches(input)) {
+        data.push(...batch.map(mapFeed));
+        await yieldReader();
+        await readerWrite.beforeScan();
+        if (reply.raw.destroyed) return;
+      }
+      return { data };
+    } finally {
+      snapshot.close();
+    }
   });
 
   app.post<{ Body: DiscoverFeedBody }>("/api/feeds/discover", async (request, reply) => {
@@ -3119,12 +3267,54 @@ export function buildServer(options: BuildServerOptions = {}) {
     reply.type("application/xml; charset=utf-8").send(opmlService.exportOpml())
   );
 
+  // A late count can otherwise keep the next HTTP request outside Fastify
+  // for the entire scan. Resolve/create the session first, then pin a private
+  // WAL snapshot before yielding. No write transaction crosses a turn.
+  async function listWithGlobalCount(input: ArticleListInput, reply: FastifyReply) {
+    const snapshot = openReadSnapshot(db.name);
+    try {
+      snapshot.exec("BEGIN");
+      const source = new SqliteArticleRepository(snapshot);
+      const result = source.list({ ...input, includeUnreadCount: false });
+      let unreadCount = 0;
+      let scanMs = 0;
+      let tick = performance.now();
+      for (const count of source.globalUnreadBatches()) {
+        unreadCount += count;
+        scanMs += performance.now() - tick;
+        await yieldReader();
+        await readerWrite.beforeScan();
+        if (reply.raw.destroyed) {
+          // This count has no response; do not silently lose the work already done.
+          app.log.info({
+            route: "/api/articles", requestId: reply.request.id, aborted: true,
+            view: input.view ?? "latest", limit: input.limit, includeUnreadCount: true,
+            unreadCountMs: roundDuration(scanMs), dbTotalMs: roundDuration((result.timing?.totalMs ?? 0) + scanMs)
+          }, "performance.article_list_closed");
+          return;
+        }
+        tick = performance.now();
+      }
+      if (result.timing) {
+        result.timing.unreadCountMs = scanMs;
+        result.timing.totalMs += scanMs;
+      }
+      return { ...result, unreadCount };
+    } finally {
+      snapshot.close();
+    }
+  }
+
   app.get<{ Querystring: ArticleQuery }>("/api/articles", async (request, reply) => {
+    const mark = (stage: string) => markList(request, stage);
+    mark("handler");
+    if (reply.raw.destroyed) return;
     const parsed = parseArticleQuery(request.query, options.now);
     if (!parsed.ok) {
       return sendApiError(reply, 400, "VALIDATION_ERROR", parsed.message, parsed.details);
     }
 
+    mark("route");
     const startedAt = performance.now();
     const activeRankContext = rankingService.getActiveRankContext();
     const listInput: ArticleListInput = {
@@ -3132,9 +3322,11 @@ export function buildServer(options: BuildServerOptions = {}) {
       rankContext: activeRankContext
     };
     if ((parsed.input.view ?? "latest") === "recommended") {
+      mark("resolve");
       const resolvedSession = resolveRecommendationSession(
         parsed.input,
-        recommendationSessionScopeKey(request.query)
+        recommendationSessionScopeKey(request.query),
+        mark
       );
       listInput.recommendationSessionId = resolvedSession.sessionId;
       if (resolvedSession.resetCursor) {
@@ -3142,22 +3334,31 @@ export function buildServer(options: BuildServerOptions = {}) {
         listInput.offset = undefined;
       }
     }
-    const result = articles.list(listInput);
+    mark("list");
+    const countLibrary = (listInput.includeUnreadCount ?? true) && !listInput.feedId && !listInput.folderId &&
+      listInput.todayStartAt === undefined && listInput.view !== "favorites" && listInput.view !== "read_later";
+    const result = countLibrary && canReadInSlices(db)
+      ? await listWithGlobalCount(listInput, reply)
+      : articles.list(listInput);
+    if (!result) return;
+    mark("map");
     const responseMapStartedAt = performance.now();
     const data = result.items.map(mapArticleListItem);
     const responseMapMs = performance.now() - responseMapStartedAt;
     const durationMs = performance.now() - startedAt;
+    mark("routeEnd");
     app.log.info(
       {
         route: "/api/articles",
+        requestId: request.id,
         view: parsed.input.view ?? "latest",
         sort: parsed.input.sort ?? null,
         limit: parsed.input.limit ?? null,
         offset: parsed.input.offset ?? 0,
         cursorType: parsed.input.cursor?.type ?? null,
-        recommendationSessionId: result.recommendationSession?.id ?? null,
+        hasSession: Boolean(result.recommendationSession),
         recommendationSessionPosition: result.recommendationSession?.consumedThrough ?? null,
-        rerankWindowId: result.recommendationSession?.rerankWindowId ?? null,
+        hasWindow: Boolean(result.recommendationSession?.rerankWindowId),
         includeUnreadCount: parsed.input.includeUnreadCount ?? true,
         itemCount: result.items.length,
         hasMore: result.nextOffset !== null,
@@ -3621,10 +3822,9 @@ export function buildServer(options: BuildServerOptions = {}) {
 
       try {
         const startedAt = performance.now();
-        const result = articleActionService.record({
-          articleId: request.params.id,
-          ...parsed.input
-        });
+        const result = await readerWrite.run(request.params.id, articleActions.usesImmediateWrite(parsed.input.type), () =>
+          articleActionService.record({ articleId: request.params.id, ...parsed.input })
+        );
         invalidateArticleExplanationCache(request.params.id);
         app.log.info(
           {
@@ -3914,6 +4114,20 @@ function sendStaticFile(reply: FastifyReply, method: string, filePath: string, c
 
 function sendWebStaticFile(reply: FastifyReply, method: string, filePath: string) {
   applyMainAppSecurityHeaders(reply, filePath);
+  // Only immutable web bundles get precompressed representations. Never
+  // compress personalized responses or do compression on first navigation.
+  if (filePath.includes(`${sep}assets${sep}`) && /\.(js|css)$/.test(filePath)) {
+    reply.header("Vary", "Accept-Encoding");
+    const acceptsGzip = reply.request.headers["accept-encoding"]?.split(",").some((part) => {
+      const match = /^gzip(?:\s*;\s*q\s*=\s*(0(?:\.\d{0,3})?|1(?:\.0{0,3})?))?$/i.exec(part.trim());
+      return match !== null && Number(match[1] ?? 1) > 0;
+    });
+    if (acceptsGzip && existsSync(`${filePath}.gz`)) {
+      applyStaticCacheHeaders(reply, filePath);
+      reply.type(contentTypeForStaticFile(filePath)).header("Content-Encoding", "gzip");
+      return reply.send(method === "HEAD" ? undefined : readFileSync(`${filePath}.gz`));
+    }
+  }
   return sendStaticFile(reply, method, filePath);
 }
 
@@ -4301,6 +4515,7 @@ function getSetupStatus(
 }
 
 function getRecommendationStatus(options: {
+  snapshot?: { indexId: string; coverage: RecommendationCoverage };
   db: DibaoDatabase;
   embeddings: SqliteEmbeddingRepository;
   profiles: SqliteProfileRepository;
@@ -4328,7 +4543,9 @@ function getRecommendationStatus(options: {
   const activeRankContext = options.rankingService.getActiveRankContext();
   const coverage = needsDiagnosticIndex
     ? coverageFor(activeIndex as EmbeddingIndexListRow | null)
-    : lightweightCoverageFor(options.db, activeIndex);
+    : activeIndex && options.snapshot?.indexId === activeIndex.id
+      ? options.snapshot.coverage
+      : lightweightCoverageFor(options.db, activeIndex);
   const behaviorCounts = Object.fromEntries(
     options.profiles.countBehaviorEvents().map((row) => [row.eventType, row.count])
   );
@@ -5642,39 +5859,41 @@ function mapRecommendationIndex(index: EmbeddingIndexRow) {
   };
 }
 
-function lightweightCoverageFor(
-  db: DibaoDatabase,
-  index: EmbeddingIndexRow | null
-): RecommendationCoverage {
-  if (!index) {
-    return coverageFor(null);
-  }
-
-  const row = db
-    .prepare(
-      `
+// Use the same predicates for the single-pass (diagnostic/in-memory) and
+// cooperative paths. Page physical rows, not matches, so sparse filters yield too.
+const firstRow = -9223372036854775808n;
+const lastRow = 9223372036854775807n;
+function coverageCounter(db: DibaoDatabase, indexId: string) {
+  const count = db.prepare(`
         with eligible_article_rows as (
           select
             a.id as articleId,
             coalesce(a.content_hash, a.id || ':' || a.updated_at) as contentHash
           from articles a
           join feeds f on f.id = a.feed_id
-          left join article_contents ac on ac.article_id = a.id
-          where a.deleted_at is null
+          where a.rowid between ? and ? and a.deleted_at is null
             and a.status != 'deleted'
             and f.deleted_at is null
             and f.enabled = 1
             and (
               trim(coalesce(a.title, '')) != ''
               or trim(coalesce(a.summary, '')) != ''
-              or trim(substr(coalesce(ac.content_text, ''), 1, 256)) != ''
+              or exists (select 1 from article_contents ac where ac.article_id = a.id
+                and trim(substr(coalesce(ac.content_text, ''), 1, 256)) != '')
             )
         )
         select
           count(*) as candidateCount,
           sum(case when ae.article_id is null then 1 else 0 end) as missingEmbeddingCount,
           sum(case when ae.article_id is not null and ae.content_hash != ear.contentHash then 1 else 0 end) as staleEmbeddingCount,
-          sum(case when ae.article_id is not null and ae.content_hash = ear.contentHash then 1 else 0 end) as coveredArticleCount,
+          sum(case when ae.article_id is not null and ae.content_hash = ear.contentHash then 1 else 0 end) as coveredArticleCount
+        from eligible_article_rows ear
+        left join article_embeddings ae indexed by idx_embedding_revision
+          on ae.article_id = ear.articleId
+         and ae.embedding_index_id = ?
+  `);
+  const row = db.prepare(`
+        select
           (
             select count(*)
             from article_embeddings ae_count
@@ -5720,40 +5939,94 @@ function lightweightCoverageFor(
             order by coalesce(j.finished_at, j.updated_at) desc, j.id desc
             limit 1
           ) as lastError
-        from eligible_article_rows ear
-        left join article_embeddings ae
-          on ae.article_id = ear.articleId
-         and ae.embedding_index_id = ?
-      `
-    )
-    .get(index.id, index.id, index.id, index.id, index.id, index.id) as
-    | {
-        candidateCount: number;
-        missingEmbeddingCount: number | null;
-        staleEmbeddingCount: number | null;
-        coveredArticleCount: number | null;
-        embeddingCount: number;
-        pendingJobs: number;
-        failedJobs: number;
-        lastFailedAt: number | null;
-        lastError: string | null;
-      }
-    | undefined;
+  `).get(indexId, indexId, indexId, indexId, indexId) as {
+    embeddingCount: number; pendingJobs: number; failedJobs: number;
+    lastFailedAt: number | null; lastError: string | null;
+  };
+  const totals = { candidateCount: 0, missingEmbeddingCount: 0, staleEmbeddingCount: 0, coveredArticleCount: 0 };
+  return {
+    add(from: bigint, to: bigint) {
+      const part = count.get(from, to, indexId) as typeof totals;
+      totals.candidateCount += part.candidateCount;
+      totals.missingEmbeddingCount += part.missingEmbeddingCount ?? 0;
+      totals.staleEmbeddingCount += part.staleEmbeddingCount ?? 0;
+      totals.coveredArticleCount += part.coveredArticleCount ?? 0;
+    },
+    result: () => finishCoverage({ ...row, ...totals })
+  };
+}
 
-  const candidateCount = row?.candidateCount ?? 0;
-  const coveredArticleCount = row?.coveredArticleCount ?? 0;
+function canReadInSlices(db: DibaoDatabase): boolean {
+  return !db.memory && !db.inTransaction && db.pragma("journal_mode", { simple: true }) === "wal";
+}
+
+async function scanArticleRows(
+  reader: DibaoDatabase,
+  counter: { add(from: bigint, to: bigint): void },
+  readerWrite: ReaderWrite,
+  signal?: AbortSignal
+): Promise<void> {
+  const boundary = reader.prepare("select rowid from articles where rowid >= ? order by rowid limit 1 offset 511")
+    .safeIntegers().pluck();
+  let from = firstRow;
+  for (;;) {
+    // Admission at request start is not enough: actions can arrive between slices.
+    await readerWrite.beforeScan();
+    signal?.throwIfAborted();
+    const to = (boundary.get(from) as bigint | undefined) ?? lastRow;
+    counter.add(from, to);
+    if (to === lastRow) break;
+    from = to + 1n;
+    await yieldReader();
+  }
+}
+
+async function readCoverageSnapshot(path: string, readerWrite: ReaderWrite, signal: AbortSignal) {
+  const reader = openReadSnapshot(path);
+  try {
+    reader.exec("BEGIN");
+    const repository = new SqliteEmbeddingRepository(reader);
+    const provider = repository.findActiveProvider();
+    const index = provider && repository.findActiveIndexForProvider(provider.id);
+    if (!index) return undefined;
+    const counter = coverageCounter(reader, index.id);
+    await scanArticleRows(reader, counter, readerWrite, signal);
+    return { indexId: index.id, coverage: counter.result() };
+  } finally {
+    reader.close(); // also ends the private read transaction on failure
+  }
+}
+
+function lightweightCoverageFor(
+  db: DibaoDatabase,
+  index: EmbeddingIndexRow | null
+): RecommendationCoverage {
+  if (!index) {
+    return coverageFor(null);
+  }
+
+  return db.transaction(() => {
+    const counter = coverageCounter(db, index.id);
+    counter.add(firstRow, lastRow);
+    return counter.result();
+  })();
+}
+
+function finishCoverage(row: Omit<RecommendationCoverage, "eligibleArticleCount" | "coverageRatio">): RecommendationCoverage {
+  const candidateCount = row.candidateCount ?? 0;
+  const coveredArticleCount = row.coveredArticleCount ?? 0;
   return {
     candidateCount,
     eligibleArticleCount: candidateCount,
-    missingEmbeddingCount: row?.missingEmbeddingCount ?? 0,
-    staleEmbeddingCount: row?.staleEmbeddingCount ?? 0,
+    missingEmbeddingCount: row.missingEmbeddingCount ?? 0,
+    staleEmbeddingCount: row.staleEmbeddingCount ?? 0,
     coveredArticleCount,
-    embeddingCount: row?.embeddingCount ?? 0,
+    embeddingCount: row.embeddingCount ?? 0,
     coverageRatio: coverageRatioForCounts(coveredArticleCount, candidateCount),
-    pendingJobs: row?.pendingJobs ?? 0,
-    failedJobs: row?.failedJobs ?? 0,
-    lastFailedAt: row?.lastFailedAt ?? null,
-    lastError: row?.lastError ?? null
+    pendingJobs: row.pendingJobs ?? 0,
+    failedJobs: row.failedJobs ?? 0,
+    lastFailedAt: row.lastFailedAt ?? null,
+    lastError: row.lastError ?? null
   };
 }
 
@@ -6550,6 +6823,15 @@ function parseReaderCommandSearchScope(
     };
   }
 
+  const searchScope = scope.searchScope;
+  if (searchScope !== undefined && searchScope !== "default" && searchScope !== "full_text") {
+    return {
+      ok: false,
+      message: "searchScope must be default or full_text",
+      details: { field: "scope.searchScope" }
+    };
+  }
+
   const source = parseReaderCommandSource(scope);
   if (!source.ok) {
     return source;
@@ -6595,6 +6877,7 @@ function parseReaderCommandSearchScope(
     scope: {
       type: "search",
       query,
+      ...(searchScope !== undefined ? { searchScope } : {}),
       state: state ?? "all",
       ...(typeof from === "number" ? { from } : {}),
       ...(typeof to === "number" ? { to } : {}),

@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { openDatabase, SqliteArticleActionRepository, SqliteArticleRepository, SqliteFeedRepository } from "@dibao/db";
 import type {
   ArticleActionRepository,
   ArticleActionType,
@@ -98,52 +99,52 @@ describe("ArticleActionService", () => {
     expect(rankingJobs.articleJobs).toEqual([]);
   });
 
-  it("can clear read-later state after a read-complete progress event without recording a new action", () => {
-    const service = new ArticleActionService({
-      actions: fixedActionRepository({
-        readLater: true,
-        clearReadLaterState: true
-      }),
-      deferPostActionWork: (work) => work(),
-      removeReadLaterOnReadComplete: () => true
-    });
+  it("clears read-later inside the read-complete write and does not repeat cleanup on a duplicate", () => {
+    const db = openDatabase(":memory:", { migrate: true });
+    try {
+      new SqliteFeedRepository(db).upsert({
+        id: "feed_1", title: "Feed 1", feedUrl: "https://example.com/feed", now: 1000
+      });
+      new SqliteArticleRepository(db).upsert({
+        id: "article_1", feedId: "feed_1", title: "Article 1", url: "https://example.com/story",
+        dedupeKey: "story", now: 1000
+      });
+      const actions = new SqliteArticleActionRepository(db);
+      actions.record({ articleId: "article_1", type: "read_later", now: 1000 });
+      let preferenceReads = 0;
+      let now = 2000;
+      const service = new ArticleActionService({
+        actions,
+        now: () => ++now,
+        removeReadLaterOnReadComplete: () => {
+          expect(db.inTransaction).toBe(true);
+          preferenceReads += 1;
+          return true;
+        }
+      });
+      service.record({ articleId: "article_1", type: "read_progress", progress: 0.89 });
+      expect(preferenceReads).toBe(0);
+      const input = {
+        articleId: "article_1", type: "read_progress", progress: 0.9, eventId: "event_read_complete"
+      } as const;
+      const result = service.record(input);
+      expect(result.eventId).toBe(input.eventId);
+      expect(result.state).toMatchObject({ readLater: false, readingProgress: 0.9, interactionStatus: "read" });
+      expect(db.inTransaction).toBe(false);
+      expect(preferenceReads).toBe(1);
 
-    const result = service.record({
-      articleId: "article_1",
-      type: "read_progress",
-      progress: 0.9
-    });
-
-    expect(result.eventId).toBe("event_read_progress");
-    expect(result.state).toMatchObject({
-      readLater: false,
-      readingProgress: 0.9,
-      interactionStatus: "read"
-    });
+      actions.record({ articleId: "article_1", type: "read_later", now: 3000 });
+      expect(service.record(input)).toMatchObject({ deduplicated: true, state: { readLater: true } });
+      expect(preferenceReads).toBe(1);
+      expect(db.prepare("select id from behavior_events where id = ?").all(input.eventId)).toHaveLength(1);
+    } finally {
+      db.close();
+    }
   });
 });
 
-function fixedActionRepository(
-  options: {
-    readLater?: boolean;
-    clearReadLaterState?: boolean;
-  } = {}
-): ArticleActionRepository {
+function fixedActionRepository(): ArticleActionRepository {
   return {
-    clearReadLater(_articleId: string): RecordArticleActionResult["state"] {
-      return {
-        read: false,
-        favorited: false,
-        liked: false,
-        readLater: !options.clearReadLaterState,
-        hidden: false,
-        notInterested: false,
-        readingProgress: 0.9,
-        interactionStatus: "read",
-        openedAt: null,
-        ignoredAt: null
-      };
-    },
     record(input: RecordArticleActionInput): RecordArticleActionResult {
       return {
         eventId: `event_${input.type}`,
@@ -151,7 +152,7 @@ function fixedActionRepository(
           read: false,
           favorited: false,
           liked: false,
-          readLater: options.readLater ?? false,
+          readLater: false,
           hidden: false,
           notInterested: false,
           readingProgress: input.progress ?? 0,

@@ -10,6 +10,35 @@
   letter-spacing: 0;
 }
 
+.shellSidebarCollapsed {
+  --layout-sidebar-width: 72px;
+}
+
+@media (min-width: 768px) {
+  .shellImmersive {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .shellImmersive .sidebar {
+    display: none;
+  }
+
+  .shellImmersive .workspace {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .shellImmersive .workspace .articlePanel,
+  .shellImmersive .workspace .feedPanel,
+  .shellImmersive .sourceBackdrop,
+  .shellImmersive .mobileBackButton {
+    display: none;
+  }
+
+  .shellImmersive .reader {
+    width: min(var(--reader-width), calc(100% - 96px));
+  }
+}
+
 .authShell {
   min-height: 100vh;
   display: grid;
@@ -249,6 +278,53 @@
   border-right: var(--border-default);
   padding: var(--space-4);
   background: var(--color-paper);
+}
+
+.sidebarToggle {
+  width: 100%;
+  min-height: 30px;
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  margin: 0 0 var(--space-3);
+  border: 0;
+  border-radius: var(--radius-sm);
+  padding: 2px var(--space-1);
+  background: transparent;
+  color: var(--color-faint);
+  cursor: pointer;
+}
+
+.sidebarToggle:hover {
+  color: var(--color-ink);
+  background: var(--color-pine-soft);
+}
+
+.sidebarToggle:focus-visible {
+  outline: 2px solid var(--color-pine);
+  outline-offset: 1px;
+}
+
+.shellSidebarCollapsed .sidebar {
+  padding-inline: var(--space-2);
+}
+
+.shellSidebarCollapsed .brand {
+  justify-content: center;
+}
+
+.shellSidebarCollapsed .brand > span,
+.shellSidebarCollapsed .navLabel {
+  display: none;
+}
+
+.shellSidebarCollapsed .sidebarToggle {
+  justify-content: center;
+}
+
+.shellSidebarCollapsed .navItem,
+.shellSidebarCollapsed .navItemActive {
+  justify-content: center;
 }
 
 .brand {
@@ -2244,6 +2320,101 @@
   background: var(--reader-background, var(--color-surface));
 }
 
+/* Announce in the viewport, then keep the same notice in the header gap
+   rather than permanently covering the first visible line of text. */
+@keyframes returnProgressNotice {
+  to { top: auto; }
+}
+
+.progressNotice {
+  position: sticky;
+  top: 40px;
+  animation: returnProgressNotice 0s 5s forwards;
+  height: 0;
+  z-index: 6;
+  pointer-events: none;
+  display: flex;
+  justify-content: center;
+  align-items: flex-end;
+}
+
+.progressNotice .actionError {
+  font: 12px/1.2 var(--font-ui);
+  padding: 2px var(--space-2);
+  background: var(--color-surface);
+  box-shadow: var(--shadow-popover);
+  overflow-wrap: anywhere;
+}
+
+.readerNavOverlay {
+  position: sticky;
+  top: calc(50dvh - 22px);
+  z-index: 5;
+  height: 0;
+  pointer-events: none;
+}
+
+.readerNavButton {
+  position: absolute;
+  top: 0;
+  width: 44px;
+  height: 44px;
+  display: grid;
+  place-items: center;
+  border: var(--border-default);
+  border-radius: 999px;
+  background: var(--color-surface);
+  color: var(--color-muted);
+  box-shadow: var(--shadow-popover);
+  pointer-events: auto;
+  cursor: pointer;
+}
+
+.readerNavButton:hover:not(:disabled) {
+  color: var(--color-pine);
+  border-color: var(--color-pine);
+}
+
+.readerNavButton:focus-visible {
+  outline: 2px solid var(--color-pine);
+  outline-offset: 2px;
+}
+
+.readerNavButton:disabled {
+  opacity: 0.35;
+  cursor: default;
+}
+
+.readerNavPrevious {
+  left: var(--space-4);
+}
+
+.readerNavNext {
+  right: var(--space-4);
+}
+
+@media (768px <= width < 1100px) {
+  .readerNavOverlay {
+    position: static;
+    display: flex;
+    justify-content: center;
+    gap: var(--space-3);
+    height: auto;
+    padding-top: var(--space-4);
+  }
+
+  .readerNavButton {
+    position: static;
+    box-shadow: none;
+  }
+}
+
+@media (width < 768px) {
+  .readerNavOverlay {
+    display: none;
+  }
+}
+
 .panelHeader {
   position: sticky;
   top: 0;
@@ -3477,6 +3648,39 @@
   text-decoration: none;
 }
 
+.readerHeaderActionsStart {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.immersiveButton {
+  min-height: var(--button-height-md);
+  border: var(--border-default);
+  border-radius: var(--button-radius);
+  padding-inline: var(--button-padding-x-md);
+  background: var(--color-pine-soft);
+  color: var(--color-pine);
+  font-size: var(--text-sm);
+  font-weight: var(--weight-semibold);
+  cursor: pointer;
+}
+
+.immersiveButton:hover {
+  border-color: var(--color-pine);
+}
+
+.immersiveButton:focus-visible {
+  outline: 2px solid var(--color-pine);
+  outline-offset: 2px;
+}
+
+@media (max-width: 767px) {
+  .readerImmersiveToggle {
+    display: none;
+  }
+}
+
 .readerHeader h2 {
   margin: 0;
   font-size: var(--reader-title-size);
@@ -4066,6 +4270,10 @@
   }
 
   .brand {
+    display: none;
+  }
+
+  .sidebarToggle {
     display: none;
   }
 

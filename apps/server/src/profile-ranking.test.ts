@@ -682,6 +682,64 @@ describe("profile algorithm and recommendation ranking", () => {
     }
   });
 
+  it("projects the tail of a multi-batch history once and ranks the reader's new signal", async () => {
+    const { db, jobs, actions, profile, ranking, profiles } = createProfileFixture();
+    try {
+      const now = () => 5000;
+      const rankingJobs = new RankingRecalculateJobService({ jobs, ranking, now });
+      const projection = new BehaviorProjectionJobService({ db, jobs, profile, rankingJobs, now });
+      for (let i = 0; i < 107; i++) {
+        actions.record({ articleId: "article_liked", type: "open", now: 1000 + i });
+      }
+      const signal = { articleId: "article_liked", type: "favorite" as const, now: 3000, eventId: "favorite-tail" };
+      actions.record(signal);
+      expect(actions.record(signal)?.deduplicated).toBe(true);
+      projection.enqueueProjection();
+      for (let t = 5000; t <= 9000; t += 1000) await drainProfileAndRankingJobs(db, t);
+      expect(db.prepare("select last_event_id from behavior_projection_cursors").pluck().get()).toBe(signal.eventId);
+      expect(profiles.getTopicSnapshot(signal.articleId)?.split(signal.eventId)).toHaveLength(2);
+      expect(db.prepare("select count(*) from interest_cluster_evidence where behavior_event_id = ?").pluck().get(signal.eventId)).toBe(1);
+      expect(activeScore(db, "article_similar")).toBeGreaterThan(activeScore(db, "article_other") ?? 0);
+    } finally { db.close(); }
+  });
+
+  it("rolls back a failed projection together with its cursor and ranking request", () => {
+    const { db, jobs, actions, profile, ranking, profiles } = createProfileFixture();
+    try {
+      const now = () => 5000;
+      const rankingJobs = new RankingRecalculateJobService({ jobs, ranking, now });
+      const projection = new BehaviorProjectionJobService({ db, jobs, profile, rankingJobs, now });
+      const articleId = "article_liked";
+      actions.record({ articleId, type: "favorite", now: 3000, eventId: "atomic-event" });
+      projection.enqueueProjection();
+      const job = jobs.claimNextDue(now())!;
+      db.exec(`create temp trigger fail_cursor before insert on behavior_projection_cursors
+        begin select raise(abort, 'cursor unavailable'); end`);
+      expect(() => projection.handleBehaviorEventProjectJob(job)).toThrow("cursor unavailable");
+      expect(profiles.getTopicSnapshot(articleId)).toBeNull();
+      expect(jobs.listOpenByType("ranking_recalculate")).toHaveLength(0);
+      expect(db.prepare("select count(*) from interest_cluster_evidence").pluck().get()).toBe(0);
+      db.exec("drop trigger fail_cursor");
+      expect(projection.handleBehaviorEventProjectJob(job).processed).toBe(1);
+      expect(profiles.getTopicSnapshot(articleId)?.split("atomic-event")).toHaveLength(2);
+      expect(jobs.listOpenByType("ranking_recalculate")).toHaveLength(1);
+    } finally { db.close(); }
+  });
+
+  it("does not let a delayed or running refresh absorb a sooner vector refresh", () => {
+    const { db, jobs, ranking } = createProfileFixture();
+    try {
+      const queue = new RankingRecalculateJobService({ jobs, ranking, now: () => 1000 });
+      const delayed = queue.enqueueAll({ delayMs: 300000 });
+      const vector = queue.enqueueArticles(["article_similar"], { delayMs: 10000 });
+      expect(vector?.id).toBe(delayed.id);
+      expect(vector?.runAfter).toBe(11000);
+      expect(queue.enqueueAll({ delayMs: 300000 }).runAfter).toBe(11000);
+      expect(jobs.claimNextDue(11000)?.id).toBe(delayed.id);
+      expect(queue.enqueueAll().id).not.toBe(delayed.id);
+    } finally { db.close(); }
+  });
+
   it("REC-031 keeps cold start and pending embedding recommendations populated", () => {
     const db = openDatabase(tempDatabasePath(), { migrate: true });
     const feeds = new SqliteFeedRepository(db);

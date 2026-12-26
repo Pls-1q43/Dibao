@@ -17,6 +17,8 @@ export const zhCN = {
   navigation: {
     ariaLabel: "主导航",
     utilityMenuLabel: "更多",
+    collapseSidebar: "收起侧栏",
+    expandSidebar: "展开侧栏",
     items: {
       latest: "最新",
       recommended: "推荐",
@@ -120,6 +122,9 @@ export const zhCN = {
     errors: {
       session: "无法读取登录状态。",
       setupStatus: "无法读取实例状态。",
+      timeout: "请求超时。",
+      busy: "数据库正忙。",
+      retrying: "正在自动重试。",
       logout: "退出登录失败。",
       logoutPending: "已从本设备退出。服务器恢复连接后会自动完成退出。"
     }
@@ -1246,6 +1251,10 @@ export const zhCN = {
   reader: {
     originalLink: "原文",
     backToList: "返回列表",
+    enterImmersive: "进入沉浸阅读",
+    exitImmersive: "退出沉浸阅读",
+    previousArticle: "上一篇",
+    nextArticle: "下一篇",
     reload: "重新加载",
     selectArticleTitle: "选择一篇文章",
     selectArticleBody: "文章详情会在这里打开。",
@@ -1403,6 +1412,11 @@ export const zhCN = {
     dismiss: "稍后"
   },
   offlineReading: {
+    sessionExpired: "登录已失效。请用原账号重新登录以同步离线操作，也可以继续离线阅读。",
+    signIn: "登录并恢复在线",
+    keepReading: "继续离线阅读",
+    sameAccount: "请用原账号登录，待同步的操作仍保存在本机。",
+    resumeFailed: "已登录，尚未恢复在线。",
     eyebrow: "离线阅读",
     open: (status: string) => `查看离线阅读状态：${status}`,
     close: "关闭离线阅读状态",
@@ -1482,6 +1496,7 @@ export const zhCN = {
       requestFailed: "请求失败，请稍后重试。",
       requestTimeout: "请求超时。系统可能正在处理后台维护，请稍后重试。",
       databaseBusy: "系统正在处理后台维护，请稍后重试。",
+      signInRequired: "请重新登录。",
       httpError: (status: number) => `请求失败（HTTP ${status}）。`
     }
   }
@@ -1509,6 +1524,8 @@ export const enUS = {
   navigation: {
     ariaLabel: "Primary navigation",
     utilityMenuLabel: "More",
+    collapseSidebar: "Collapse sidebar",
+    expandSidebar: "Expand sidebar",
     items: {
       latest: "Latest",
       recommended: "For You",
@@ -1612,6 +1629,9 @@ export const enUS = {
     errors: {
       session: "Could not check your session.",
       setupStatus: "Could not read instance status.",
+      timeout: "Request timed out.",
+      busy: "The database is busy.",
+      retrying: "Retrying automatically.",
       logout: "Log out failed.",
       logoutPending: "You are logged out on this device. Server logout will finish automatically after the connection returns."
     }
@@ -2733,6 +2753,10 @@ export const enUS = {
   reader: {
     originalLink: "Original",
     backToList: "Back to list",
+    enterImmersive: "Enter focus reading",
+    exitImmersive: "Exit focus reading",
+    previousArticle: "Previous article",
+    nextArticle: "Next article",
     reload: "Reload",
     selectArticleTitle: "Select an article",
     selectArticleBody: "Article details will open here.",
@@ -2896,6 +2920,11 @@ export const enUS = {
     dismiss: "Later"
   },
   offlineReading: {
+    sessionExpired: "Your session expired. Sign in with the same account to sync, or keep reading offline.",
+    signIn: "Sign in and go online",
+    keepReading: "Keep reading offline",
+    sameAccount: "Sign in with the same account. Pending changes remain on this device.",
+    resumeFailed: "Signed in, but not back online yet.",
     eyebrow: "Offline reading",
     open: (status: string) => `View offline reading status: ${status}`,
     close: "Close offline reading status",
@@ -2975,6 +3004,7 @@ export const enUS = {
       requestFailed: "Request failed. Please try again.",
       requestTimeout: "Request timed out. Dibao may be busy with background maintenance.",
       databaseBusy: "Dibao is busy with background maintenance. Please try again shortly.",
+      signInRequired: "Please sign in again.",
       httpError: (status: number) => `Request failed (HTTP ${status}).`
     }
   }
@@ -2991,6 +3021,8 @@ export const jaJP = {
   navigation: {
     ariaLabel: "メインナビゲーション",
     utilityMenuLabel: "その他",
+    collapseSidebar: "サイドバーを閉じる",
+    expandSidebar: "サイドバーを開く",
     items: {
       latest: "最新",
       recommended: "おすすめ",
@@ -3094,6 +3126,9 @@ export const jaJP = {
     errors: {
       session: "ログイン状態を取得できませんでした。",
       setupStatus: "インスタンス状態を取得できませんでした。",
+      timeout: "リクエストがタイムアウトしました。",
+      busy: "データベースが混み合っています。",
+      retrying: "自動で再試行しています。",
       logout: "ログアウトに失敗しました。",
       logoutPending: "このデバイスからログアウトしました。接続の復旧後、サーバー側のログアウトが自動的に完了します。"
     }
@@ -4215,6 +4250,10 @@ export const jaJP = {
   reader: {
     originalLink: "原文",
     backToList: "一覧に戻る",
+    enterImmersive: "没入読書を開く",
+    exitImmersive: "没入読書を閉じる",
+    previousArticle: "前の記事",
+    nextArticle: "次の記事",
     reload: "再読み込み",
     selectArticleTitle: "記事を選択",
     selectArticleBody: "記事の詳細はここに表示されます。",
@@ -4378,6 +4417,11 @@ export const jaJP = {
     dismiss: "あとで"
   },
   offlineReading: {
+    sessionExpired: "ログインの有効期限が切れました。同じアカウントでログインして同期するか、オフラインで閲覧を続けられます。",
+    signIn: "ログインしてオンラインに戻る",
+    keepReading: "オフラインで読む",
+    sameAccount: "元のアカウントでログインしてください。未同期の操作は端末に保存されています。",
+    resumeFailed: "ログイン済みですが、まだオンラインに戻っていません。",
     eyebrow: "オフライン閲覧",
     open: (status: string) => `オフライン閲覧の状態を表示：${status}`,
     close: "オフライン閲覧の状態を閉じる",
@@ -4457,6 +4501,7 @@ export const jaJP = {
       requestFailed: "リクエストに失敗しました。もう一度お試しください。",
       requestTimeout: "リクエストがタイムアウトしました。バックグラウンドメンテナンス中の可能性があります。",
       databaseBusy: "邸報はバックグラウンドメンテナンス中です。少し待ってから再試行してください。",
+      signInRequired: "再度ログインしてください。",
       httpError: (status: number) => `リクエストに失敗しました（HTTP ${status}）。`
     }
   }

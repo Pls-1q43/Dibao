@@ -7,15 +7,22 @@ export const RANKING_RECALCULATE_JOB_TYPE = "ranking_recalculate" as const;
 export const RANKING_RECALCULATE_REFRESH_DELAY_MS = 10_000;
 export const RANKING_RECALCULATE_JOB_PRIORITY = -20;
 
+// Persist the origin through foreground deferral and restart without changing
+// the canonical rank payload. Still lower priority than ordinary reader work.
+export const VECTOR_RANK_PRIORITY = RANKING_RECALCULATE_JOB_PRIORITY + 1;
+export const VECTOR_RANK_DEFER_MS = 16_000;
+
 export type RankingRecalculateJobPayload = Record<string, never>;
 
 export type RankingRecalculateEnqueueOptions = {
   delayMs?: number;
+  vectorsWritten?: boolean;
 };
 
 export type RankingRecalculateJobServiceOptions = {
-  jobs: Pick<JobRepository, "cancel" | "enqueue" | "listOpenByType">;
+  jobs: Pick<JobRepository, "cancel" | "enqueue" | "listOpenByType" | "advanceQueued">;
   ranking: ArticleRankingRecalculator;
+  mergeVectorRank?: (id: string, priority: number, due: number, now: number) => JobRow | null;
   now?: () => number;
   jobIdFactory?: () => string;
 };
@@ -30,21 +37,28 @@ export class RankingRecalculateJobService {
   }
 
   enqueueAll(options: RankingRecalculateEnqueueOptions = {}): JobRow {
+    const now = this.now();
+    const runAfter = now + Math.max(0, options.delayMs ?? 0);
     const existing = this.options.jobs
       .listOpenByType(RANKING_RECALCULATE_JOB_TYPE)
-      .find((job) => parseRankingRecalculatePayload(job.payloadJson) !== null);
-    if (existing) {
-      return existing;
+      .find((job) => job.status === "queued" && parseRankingRecalculatePayload(job.payloadJson) !== null);
+    const vectorRank = options.vectorsWritten && this.options.mergeVectorRank;
+    if (existing && vectorRank && existing.priority < VECTOR_RANK_PRIORITY) {
+      const merged = vectorRank(existing.id, VECTOR_RANK_PRIORITY, runAfter, now);
+      if (merged?.status === "queued") return merged;
+    } else if (existing) {
+      if (existing.runAfter <= runAfter || existing.attempts || existing.error) return existing;
+      const advanced = this.options.jobs.advanceQueued(existing.id, runAfter, now);
+      if (advanced?.status === "queued") return advanced;
     }
 
-    const now = this.now();
     return this.options.jobs.enqueue({
       id: this.jobIdFactory(),
       type: RANKING_RECALCULATE_JOB_TYPE,
       payloadJson: null,
       maxAttempts: 2,
-      priority: RANKING_RECALCULATE_JOB_PRIORITY,
-      runAfter: now + Math.max(0, options.delayMs ?? 0),
+      priority: vectorRank ? VECTOR_RANK_PRIORITY : RANKING_RECALCULATE_JOB_PRIORITY,
+      runAfter,
       now
     });
   }

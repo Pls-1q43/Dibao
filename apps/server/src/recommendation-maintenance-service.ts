@@ -537,21 +537,20 @@ export class RecommendationMaintenanceService {
       `
     );
 
+    // Publish the full snapshot atomically, but don't hold the WAL writer
+    // during normalization and hashing of unrelated articles.
+    const fingerprints = rows.map((row) => {
+      const title = normalizeTitle(row.title);
+      return {
+        row, title, url: normalizeUrl(row.canonicalUrl ?? row.url),
+        titleHash: sha256(title), titleBits: simhash(title),
+        summaryBits: simhash(normalizeTitle(row.summary ?? ""))
+      };
+    });
     this.options.db.transaction(() => {
-      for (const row of rows) {
-        const normalizedTitle = normalizeTitle(row.title);
-        insert.run(
-          row.id,
-          row.dedupeKey,
-          row.contentHash,
-          row.canonicalUrl,
-          normalizeUrl(row.canonicalUrl ?? row.url),
-          normalizedTitle,
-          sha256(normalizedTitle),
-          simhash(normalizedTitle),
-          simhash(normalizeTitle(row.summary ?? "")),
-          now
-        );
+      for (const { row, title, url, titleHash, titleBits, summaryBits } of fingerprints) {
+        insert.run(row.id, row.dedupeKey, row.contentHash, row.canonicalUrl,
+          url, title, titleHash, titleBits, summaryBits, now);
       }
       this.touchBackfillState("article_fingerprint_backfill", "succeeded", rows.length);
     })();
@@ -1265,20 +1264,19 @@ function normalizeTitle(title: string): string {
 
 function simhash(text: string): string {
   const tokens = tokenize(text);
-  const bits = new Array<number>(64).fill(0);
+  // Same leading 64 SHA-256 bits, in digest byte order. A tie stays zero.
+  const bits = new Int32Array(64);
   for (const token of tokens) {
-    const hash = BigInt(`0x${sha256(token).slice(0, 16)}`);
-    for (let bit = 0; bit < 64; bit += 1) {
-      bits[bit] += (hash & (1n << BigInt(bit))) === 0n ? -1 : 1;
+    const hash = createHash("sha256").update(token).digest();
+    for (let bit = 0; bit < 64; bit++) {
+      bits[bit] += (hash[bit >> 3]! >> (bit & 7)) & 1;
     }
   }
-  let result = 0n;
-  for (let bit = 0; bit < 64; bit += 1) {
-    if ((bits[bit] ?? 0) > 0) {
-      result |= 1n << BigInt(bit);
-    }
+  const result = Buffer.alloc(8);
+  for (let bit = 0; bit < 64; bit++) {
+    if (bits[bit]! * 2 > tokens.length) result[bit >> 3] |= 1 << (bit & 7);
   }
-  return result.toString(16).padStart(16, "0");
+  return result.toString("hex");
 }
 
 function hammingDistanceHex(left: string, right: string): number {

@@ -48,6 +48,10 @@ export interface EmbeddingRepository {
 }
 
 export class SqliteEmbeddingRepository implements EmbeddingRepository {
+  // Reuse statement plans on this connection, never query results.
+  private findActiveProviderStatement?: import("better-sqlite3").Statement;
+  private findActiveIndexForProviderStatement?: import("better-sqlite3").Statement;
+
   constructor(private readonly db: DibaoDatabase) {}
 
   deleteProvider(id: string): boolean {
@@ -69,16 +73,15 @@ export class SqliteEmbeddingRepository implements EmbeddingRepository {
   }
 
   findActiveProvider(): EmbeddingProviderRow | null {
-    const row = this.db
-      .prepare(
-        `
-          ${baseProviderSelect()}
-          where enabled = 1
-          order by updated_at desc, id
-          limit 1
-        `
-      )
-      .get() as EmbeddingProviderDbRow | undefined;
+    this.findActiveProviderStatement ??= this.db.prepare(
+      `
+        ${baseProviderSelect()}
+        where enabled = 1
+        order by updated_at desc, id
+        limit 1
+      `
+    );
+    const row = this.findActiveProviderStatement.get() as EmbeddingProviderDbRow | undefined;
 
     return row ? mapProvider(row) : null;
   }
@@ -369,17 +372,16 @@ export class SqliteEmbeddingRepository implements EmbeddingRepository {
   }
 
   findActiveIndexForProvider(providerId: string): EmbeddingIndexRow | null {
-    const row = this.db
-      .prepare(
-        `
-          ${baseIndexSelect()}
-          where provider_id = ?
-            and status = 'active'
-          order by updated_at desc, id
-          limit 1
-        `
-      )
-      .get(providerId) as EmbeddingIndexRow | undefined;
+    this.findActiveIndexForProviderStatement ??= this.db.prepare(
+      `
+        ${baseIndexSelect()}
+        where provider_id = ?
+          and status = 'active'
+        order by updated_at desc, id
+        limit 1
+      `
+    );
+    const row = this.findActiveIndexForProviderStatement.get(providerId) as EmbeddingIndexRow | undefined;
 
     return row ?? null;
   }

@@ -26,7 +26,7 @@ If the Sentry config is missing or empty, treat the release image as invalid and
 
 ### User-Facing Release Notes
 
-Follow the feature-first style of previous releases. Start each language with a short product summary, then describe new features, improvements and concrete fixes from the previous public tag in user terms. Do not present existing features as new. Keep upgrade impact, migrations, direct downloads and known limitations below the changes. Put detailed installation instructions, test counts, CI/recovery records, vulnerability findings and implementation details in linked guides or the release audit, not in the lead release narrative. Keep Simplified Chinese, English and Japanese equivalent in scope and limitations.
+Follow the feature-first style of previous releases. Start each language with a short product summary, then describe new features, improvements and concrete fixes from the previous public tag in user terms. Do not present existing features as new. Keep upgrade impact, migrations, direct downloads and known limitations below the changes. Put detailed installation instructions, test counts, CI/recovery records, vulnerability findings and implementation details in linked guides or the release audit, not in the lead release narrative. Keep Simplified Chinese, English and Japanese equivalent in scope and limitations. For v0.4.5 only, use Simplified Chinese and English with one shared bilingual performance table. Both the preflight and publication checks enforce this exception.
 
 Every formal release, starting with 0.4.1, must deliver Docker linux/amd64 and linux/arm64 plus Windows x64 EXE, Intel Mac DMG and Apple Silicon Mac DMG. Desktop assets are direct Release downloads, not Actions wrappers. Missing targets block promotion; a Docker-only build is not a complete release.
 
@@ -48,7 +48,7 @@ Draft lookup must include the authenticated paginated releases listing: the tag 
 - [ ] Audit production dependencies and review build-only advisories; no fixable high/critical findings. Retain vendor-unfixed findings and review their runtime reachability.
 - [ ] Browser/mobile E2E proves desktop controls absent; Docker contains no Electron or desktop runtime.
 - [ ] Validate direct installers, blockmaps, merged Mac updater metadata, SHA256SUMS and source manifest before Docker promotion.
-- [ ] Three-language notes include install, full-data backup, migration list, rollback and unsigned/manual-update limitations.
+- [ ] Release notes in all required languages include install, full-data backup, migration list, rollback and unsigned/manual-update limitations.
 - [ ] Create the release tag only after explicit approval.
 - [ ] Publish the Docker image with an explicit immutable version tag.
 - [ ] Verify the published Docker image has non-empty runtime and browser Sentry config without printing private values.

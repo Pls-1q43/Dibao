@@ -113,11 +113,18 @@ export interface RankingRepository {
   }): ArticleRankingCandidateRow[];
   listBaseCandidates(input?: { articleIds?: string[] }): ArticleRankingCandidateRow[];
   upsertScore(input: UpsertArticleRankScoreInput): void;
+  writeRankRows?(base: UpsertArticleRankScoreInput[], ranked: UpsertArticleRankScoreInput[],
+    explanations: UpsertArticleRankExplanationInput[], check: () => void): void;
   upsertBaseScore(input: UpsertArticleRankScoreInput): void;
   upsertExplanation(input: UpsertArticleRankExplanationInput): void;
 }
 
 export class SqliteRankingRepository implements RankingRepository {
+  // Reuse the two hot statements on this connection, including after rollback.
+  // Bind every row inside the original transaction; never cache values or rows.
+  private readonly scoreWrites = new Map<number, import("better-sqlite3").Statement>();
+  private readonly explanationWrites = new Map<number, import("better-sqlite3").Statement>();
+
   constructor(private readonly db: DibaoDatabase) {}
 
   countRankedArticles(input: { activeRankContext: string }): RankedArticleCountsRow {
@@ -337,8 +344,8 @@ export class SqliteRankingRepository implements RankingRepository {
     const orderedPage = articleIds === undefined && limit !== null;
     // The shipped articles schema has a text PRIMARY KEY(id). Keep that order
     // and make articles the outer loop so LIMIT stops after enough eligible rows.
-    const articleIndex = orderedPage ? "indexed by sqlite_autoindex_articles_1" : "";
-    const feedJoin = orderedPage ? "cross join" : "join";
+    const articleIndex = orderedPage || articleIds ? "indexed by sqlite_autoindex_articles_1" : "";
+    const feedJoin = orderedPage || articleIds ? "cross join" : "join";
     const filterParams: unknown[] = [];
     if (articleIds) {
       filterParams.push(...articleIds);
@@ -493,10 +500,34 @@ export class SqliteRankingRepository implements RankingRepository {
     return this.listCandidates(input);
   }
 
+  // One outer transaction owns the window. Bound statement sizes to 1 and 16
+  // (at most 480 parameters), including when a page ends in a partial group.
+  writeRankRows(base: UpsertArticleRankScoreInput[], ranked: UpsertArticleRankScoreInput[],
+    explanations: UpsertArticleRankExplanationInput[], check: () => void): void {
+    if (!this.db.inTransaction) throw new Error("Rank window requires an active transaction");
+    const batch = <T>(rows: T[], write: (items: T[]) => void) => {
+      for (let index = 0; index < rows.length;) {
+        const count = rows.length - index >= 16 ? 16 : 1;
+        write(rows.slice(index, index + count));
+        index += count;
+        check();
+      }
+    };
+    batch(base, items => this.scoreStatement(items.length).run(...items.map(row =>
+      this.scoreValues({ ...row, embeddingIndexId: null }))));
+    batch(ranked, items => this.scoreStatement(items.length).run(...items.map(row => this.scoreValues(row))));
+    batch(explanations, items => this.explanationStatement(items.length).run(...items.map(row =>
+      this.explanationValues(row))));
+  }
+
   upsertScore(input: UpsertArticleRankScoreInput): void {
-    this.db
-      .prepare(
-        `
+    this.scoreStatement(1).run(this.scoreValues(input));
+  }
+
+  private scoreStatement(size: number) {
+    const cached = this.scoreWrites.get(size);
+    if (cached) return cached;
+    const statement = this.db.prepare(`
           insert into article_rank_scores (
             article_id,
             rank_context,
@@ -529,7 +560,7 @@ export class SqliteRankingRepository implements RankingRepository {
             cocoon_level,
             calculated_at
           )
-          values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          values ${Array(size).fill("(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)").join(", ")}
           on conflict(article_id, rank_context) do update set
             embedding_index_id = excluded.embedding_index_id,
             score = excluded.score,
@@ -559,40 +590,44 @@ export class SqliteRankingRepository implements RankingRepository {
             feature_schema_version = excluded.feature_schema_version,
             cocoon_level = excluded.cocoon_level,
             calculated_at = excluded.calculated_at
-        `
-      )
-      .run(
-        input.articleId,
-        input.rankContext ?? BASE_RANK_CONTEXT,
-        input.embeddingIndexId ?? null,
-        input.score,
-        input.baseScore ?? null,
-        input.ftrlScore ?? null,
-        input.interestScore,
-        input.semanticScore ?? input.interestScore,
-        input.bm25Score ?? null,
-        input.sourceScore,
-        input.freshnessScore,
-        input.stateScore,
-        input.diversityScore,
-        input.penaltyScore,
-        input.negativePenalty ?? null,
-        input.duplicatePenalty ?? null,
-        input.diversityPenalty ?? null,
-        input.explorationBonus ?? null,
-        input.explorationBucketKey ?? null,
-        input.wasExploration ? 1 : 0,
-        input.pendingEmbeddingScore ?? null,
-        input.exposurePenalty ?? null,
-        input.preRerankScore ?? null,
-        input.rerankScore ?? null,
-        input.rerankPosition ?? null,
-        input.rerankWindowId ?? null,
-        input.algorithmVersion ?? null,
-        input.featureSchemaVersion ?? null,
-        input.cocoonLevel ?? null,
-        input.calculatedAt
-      );
+        `);
+    this.scoreWrites.set(size, statement);
+    return statement;
+  }
+
+  private scoreValues(input: UpsertArticleRankScoreInput) {
+    return [
+      input.articleId,
+      input.rankContext ?? BASE_RANK_CONTEXT,
+      input.embeddingIndexId ?? null,
+      input.score,
+      input.baseScore ?? null,
+      input.ftrlScore ?? null,
+      input.interestScore,
+      input.semanticScore ?? input.interestScore,
+      input.bm25Score ?? null,
+      input.sourceScore,
+      input.freshnessScore,
+      input.stateScore,
+      input.diversityScore,
+      input.penaltyScore,
+      input.negativePenalty ?? null,
+      input.duplicatePenalty ?? null,
+      input.diversityPenalty ?? null,
+      input.explorationBonus ?? null,
+      input.explorationBucketKey ?? null,
+      input.wasExploration ? 1 : 0,
+      input.pendingEmbeddingScore ?? null,
+      input.exposurePenalty ?? null,
+      input.preRerankScore ?? null,
+      input.rerankScore ?? null,
+      input.rerankPosition ?? null,
+      input.rerankWindowId ?? null,
+      input.algorithmVersion ?? null,
+      input.featureSchemaVersion ?? null,
+      input.cocoonLevel ?? null,
+      input.calculatedAt
+    ];
   }
 
   upsertBaseScore(input: UpsertArticleRankScoreInput): void {
@@ -604,9 +639,13 @@ export class SqliteRankingRepository implements RankingRepository {
   }
 
   upsertExplanation(input: UpsertArticleRankExplanationInput): void {
-    this.db
-      .prepare(
-        `
+    this.explanationStatement(1).run(this.explanationValues(input));
+  }
+
+  private explanationStatement(size: number) {
+    const cached = this.explanationWrites.get(size);
+    if (cached) return cached;
+    const statement = this.db.prepare(`
           insert into article_rank_explanations (
             article_id,
             rank_context,
@@ -614,20 +653,24 @@ export class SqliteRankingRepository implements RankingRepository {
             payload_json,
             created_at
           )
-          values (?, ?, ?, ?, ?)
+          values ${Array(size).fill("(?, ?, ?, ?, ?)").join(", ")}
           on conflict(article_id, rank_context) do update set
             embedding_index_id = excluded.embedding_index_id,
             payload_json = excluded.payload_json,
             created_at = excluded.created_at
-        `
-      )
-      .run(
-        input.articleId,
-        input.rankContext,
-        input.embeddingIndexId ?? null,
-        input.payloadJson,
-        input.createdAt
-      );
+        `);
+    this.explanationWrites.set(size, statement);
+    return statement;
+  }
+
+  private explanationValues(input: UpsertArticleRankExplanationInput) {
+    return [
+      input.articleId,
+      input.rankContext,
+      input.embeddingIndexId ?? null,
+      input.payloadJson,
+      input.createdAt
+    ];
   }
 
   private embeddingIndexIdForRankContext(rankContext: string): string | null {

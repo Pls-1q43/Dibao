@@ -172,6 +172,87 @@ describe("job runner foundation", () => {
     }
   });
 
+  it("reserves a due ranking slot across drains without starving ordinary jobs", async () => {
+    const db = createEmptyDatabase();
+    const jobs = new SqliteJobRepository(db);
+    const calls: string[] = [];
+    let serial = 0;
+    function enqueue(type: "feed_refresh" | "ranking_recalculate", now = 1000) {
+      jobs.enqueue({ id: `job_fair_${++serial}`, type, now, priority: type === "feed_refresh" ? 0 : -20 });
+    }
+    const runner = new JobRunner({
+      jobs,
+      now: () => 1000,
+      maxJobsPerDrain: 2,
+      reservedJobType: "ranking_recalculate",
+      handlers: {
+        feed_refresh: () => { calls.push("feed"); enqueue("feed_refresh"); },
+        ranking_recalculate: () => { calls.push("rank"); enqueue("ranking_recalculate"); }
+      }
+    });
+    try {
+      for (let index = 0; index < 6; index++) enqueue("feed_refresh");
+      enqueue("ranking_recalculate", 2000);
+      await runner.drainDue();
+      await runner.drainDue();
+      await runner.drainDue();
+      expect(calls).toEqual(Array(6).fill("feed"));
+      enqueue("ranking_recalculate");
+      for (let index = 0; index < 5; index++) await runner.drainDue();
+      expect(calls.slice(6)).toEqual(["rank", "feed", "feed", "feed", "feed", "rank", "feed", "feed", "feed", "feed"]);
+      expect(jobs.countByTypeAndStatus("feed_refresh", "queued")).toBe(6);
+    } finally {
+      db.close();
+    }
+  });
+
+  it("interleaves due vectors with a feed wave without displacing a reserved ranking", async () => {
+    const db = createEmptyDatabase();
+    try {
+      const jobs = new SqliteJobRepository(db);
+      const calls: string[] = [];
+      const runner = new JobRunner({ jobs, now: () => 1200,
+        reservedJobType: "ranking_recalculate", reserveEmbeddingSlot: true,
+        handlers: {
+          feed_refresh: () => { calls.push("feed"); },
+          embedding_generate: () => { calls.push("vector"); },
+          ranking_recalculate: () => { calls.push("rank"); }
+        }
+      });
+      for (let i = 0; i < 9; i++) enqueueFeedJob(jobs, `feed_${i}`, 1000);
+      jobs.enqueue({ id: "later", type: "embedding_generate", now: 1400 });
+      jobs.enqueue({ id: "vector", type: "embedding_generate", now: 1100 });
+      jobs.enqueue({ id: "rank", type: "ranking_recalculate", now: 1100, priority: -20 });
+      expect(await runner.drainDue()).toBe(11);
+      expect(calls).toEqual([...Array(4).fill("feed"), "rank", "vector", ...Array(5).fill("feed")]);
+      expect(jobs.nextReaderJobAt()).toBe(1400);
+    } finally { db.close(); }
+  });
+
+  it("yields outside the write lock and does not undo an edit during a navigation", async () => {
+    const db = createEmptyDatabase();
+    try {
+      const feeds = new SqliteFeedRepository(db);
+      const articles = new SqliteArticleRepository(db);
+      const id = "feed_navigation";
+      feeds.upsert({ id, title: "Initial", feedUrl: "https://example.com/source", now: 1000 });
+      let checks = 0;
+      const service = new FeedRefreshService({ db, articles, feeds, resolveHostname: publicTestResolver,
+        navigationRemaining() {
+          expect(db.inTransaction).toBe(false);
+          if (++checks === 2) feeds.update({ id, enabled: false, now: 2000 });
+          return 1;
+        },
+        fetcher: async () => new Response('<rss version="2.0"><channel><title>Remote</title><link>https://example.com/</link><description>Data</description></channel></rss>')
+      });
+      await expect(service.refreshFeed(id)).rejects.toMatchObject({ code: "CONFLICT" });
+      expect(checks).toBe(2);
+      expect(feeds.findById(id)).toMatchObject({ title: "Initial", enabled: false });
+      feeds.update({ id, enabled: true, now: 3000 });
+      expect((await service.refreshFeed(id)).feed.title).toBe("Remote");
+    } finally { db.close(); }
+  });
+
   it("limits each drain pass when maxJobsPerDrain is configured", async () => {
     const db = createEmptyDatabase();
     const jobs = new SqliteJobRepository(db);
@@ -1743,6 +1824,42 @@ describe("job runner foundation", () => {
     } finally {
       db.close();
     }
+  });
+
+  it("merges vector work into an unattempted quiet deferral without resetting age or bypassing backoff", () => {
+    const db = createEmptyDatabase();
+    try {
+      const jobs = new SqliteJobRepository(db);
+      let now = 1000;
+      const make = () => new RankingRecalculateJobService({
+        jobs, now: () => now, mergeVectorRank: jobs.mergeVectorRank.bind(jobs),
+        ranking: { recalculateArticle: () => 1, recalculateArticles: () => 1, recalculateAll: () => 1 }
+      });
+      const work = { delayMs: 10_000, vectorsWritten: true };
+      const original = make().enqueueAll();
+      jobs.claimById(original.id, now);
+      jobs.defer(original.id, "Deferred ranking_recalculate for foreground activity", 31_000, now);
+      now = 2000;
+      const merged = make().enqueueArticles(["a"], work)!;
+      expect(merged).toMatchObject({ id: original.id, createdAt: 1000, attempts: 0, runAfter: 12_000, priority: -19 });
+      now = 3000;
+      expect(make().enqueueAll(work)).toEqual(merged);
+      expect(jobs.listOpenByType(original.type)).toHaveLength(1);
+      now = 12_000;
+      expect(jobs.claimById(original.id, now)?.attempts).toBe(1);
+      const afterClaim = make().enqueueAll(work);
+      expect(afterClaim.id).not.toBe(original.id);
+      expect(afterClaim.priority).toBe(-19);
+      jobs.markSucceeded(original.id, now);
+      now = 22_000;
+      jobs.claimById(afterClaim.id, now);
+      const retry = jobs.markFailedOrRetry(afterClaim.id, "transient", now, 50_000);
+      expect(make().enqueueAll(work)).toEqual(retry);
+      expect(jobs.claimById(afterClaim.id, now + 16_000)).toBeNull();
+      expect(jobs.claimById(afterClaim.id, retry!.runAfter)?.attempts).toBe(2);
+      jobs.markSucceeded(afterClaim.id, retry!.runAfter);
+      expect(jobs.listOpenByType(original.type)).toEqual([]);
+    } finally { db.close(); }
   });
 
   it("cancels legacy cursor ranking jobs without running a full-history scan", () => {

@@ -17,7 +17,7 @@
 <p align="center">
   <a href="https://github.com/Pls-1q43/Dibao"><img alt="GitHub repository" src="https://img.shields.io/badge/GitHub-Pls--1q43%2FDibao-111827?logo=github" /></a>
   <a href="./compose.yaml"><img alt="Docker Compose" src="https://img.shields.io/badge/Docker_Compose-ready-2563eb?logo=docker&logoColor=white" /></a>
-  <a href="./docs/release-notes-v0.4.2.md"><img alt="Release notes" src="https://img.shields.io/badge/release_notes-v0.4.2-2f6f5e" /></a>
+  <a href="./docs/release-notes-v0.4.5.md"><img alt="Release notes" src="https://img.shields.io/badge/release_notes-v0.4.5-2f6f5e" /></a>
 </p>
 
 ---
@@ -39,7 +39,7 @@ Quick links:
 - [Backup And Upgrade](#backup-and-upgrade)
 - [License](#license)
 - [FAQ](#faq)
-- [Release notes](./docs/release-notes-v0.4.2.md#english)
+- [Release notes](./docs/release-notes-v0.4.5.md#english)
 - [Roadmap](https://github.com/users/Pls-1q43/projects/1)
 - [Chinese home page](./README.md)
 
@@ -83,7 +83,7 @@ name: dibao
 
 services:
   dibao:
-    image: ghcr.io/pls-1q43/dibao:v0.4.2
+    image: ghcr.io/pls-1q43/dibao:v0.4.5
     restart: unless-stopped
     ports:
       - "8080:8080"
@@ -163,7 +163,7 @@ docker compose stop
 tar czf "dibao-data-backup-$(date +%Y%m%d-%H%M%S).tgz" -C data .
 ```
 
-Set the Compose image to `ghcr.io/pls-1q43/dibao:v0.4.2`, then upgrade:
+Verify that you can read and restore the backup. Keep the existing `/data` mount, set the Compose image to `ghcr.io/pls-1q43/dibao:v0.4.5` and start only one instance:
 
 ```bash
 docker compose pull
@@ -171,11 +171,11 @@ docker compose up -d
 docker compose ps
 ```
 
-There are no new SQL migrations or mandatory derived-data updates from v0.4.1 to v0.4.2. Older versions automatically apply `027_recommendation_sessions.sql` and any earlier pending migrations. When needed, a blocking recommendation-data upgrade screen appears; normal features resume after completion. Existing vectors are reused without embedding recomputation.
+On the first start after upgrading from v0.4.2 to v0.4.5, `028_reader_access.sql` creates six indexes for reader queries. Allow extra time and disk space for large libraries. Earlier versions also apply pending migrations. If a recommendation data upgrade is needed, normal features pause until it finishes. Existing embeddings are reused, not recomputed.
 
-Check `/api/system/health` for `data.ok: true` and `data.version: "0.4.2"`. While signed in, also check `/api/system/upgrade/status`: an existing-data upgrade must reach `data.id: "recommendation-contract"`, `data.state: "completed"`, and `data.blocking: false`. A fresh empty database may report `not_required` without blocking. HTTP 200 or a healthy container alone does not prove upgrade completion.
+Check `/api/system/health` for `data.ok: true` and `data.version: "0.4.5"`. While signed in, also check `/api/system/upgrade/status`: an existing-data upgrade must reach `data.id: "recommendation-contract"`, `data.state: "completed"`, and `data.blocking: false`. A fresh empty database may report `not_required` without blocking. HTTP 200 or a healthy container alone does not prove upgrade completion.
 
-To roll back, stop the new container, restore the complete pre-upgrade `/data` backup into a clean directory or new volume, and start the previous image. Do not run an older image against the migrated database or overlay a backup onto newer WAL files. See the [v0.4.1 installation and rollback notes](./docs/release-notes-v0.4.1.md#docker-installation-backup-and-rollback).
+To roll back, stop the new container and save a separate copy of all current data. Decide how to preserve changes made since the backup. Restore the entire pre-upgrade `/data` backup into a clean, separate directory or new volume and verify it before switching back. Never run an older image against a migrated database or restore over newer WAL files. See the [v0.4.5 release notes](./docs/release-notes-v0.4.5.md#english).
 
 ### License
 

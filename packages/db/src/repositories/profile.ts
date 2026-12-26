@@ -82,6 +82,7 @@ export interface ProfileRepository {
   listFeedBehaviorEvents(feedId: string): FeedBehaviorEventRow[];
   updateCluster(input: UpdateInterestClusterInput): InterestClusterRow | null;
   upsertCluster(input: UpsertInterestClusterInput): InterestClusterRow;
+  feedStatsMatch(input: FeedStatsInput): boolean;
   upsertFeedStats(input: FeedStatsInput): void;
   upsertTopicSnapshot(input: {
     articleId: string;
@@ -92,6 +93,14 @@ export interface ProfileRepository {
 }
 
 export class SqliteProfileRepository implements ProfileRepository {
+  // Reuse statement plans on this connection, never query results.
+  private findEventForIndexStatement?: import("better-sqlite3").Statement;
+  private getTopicSnapshotStatement?: import("better-sqlite3").Statement;
+  private upsertTopicSnapshotStatement?: import("better-sqlite3").Statement;
+  private listFeedBehaviorEventsStatement?: import("better-sqlite3").Statement;
+  private feedStatsMatchStatement?: import("better-sqlite3").Statement;
+  private upsertFeedStatsStatement?: import("better-sqlite3").Statement;
+
   constructor(private readonly db: DibaoDatabase) {}
 
   countBehaviorEvents(): BehaviorEventCountRow[] {
@@ -200,18 +209,17 @@ export class SqliteProfileRepository implements ProfileRepository {
     eventId: string,
     embeddingIndexId: string | null
   ): ProfileBehaviorEventRow | null {
-    const row = this.db
-      .prepare(
-        `
-          ${profileEventSelect()}
-          where be.id = ?
-            and a.deleted_at is null
-            and a.status != 'deleted'
-            and f.deleted_at is null
-            and f.enabled = 1
-        `
-      )
-      .get(embeddingIndexId ?? "", eventId) as ProfileBehaviorEventDbRow | undefined;
+    this.findEventForIndexStatement ??= this.db.prepare(
+      `
+        ${profileEventSelect()}
+        where be.id = ?
+          and a.deleted_at is null
+          and a.status != 'deleted'
+          and f.deleted_at is null
+          and f.enabled = 1
+      `
+    );
+    const row = this.findEventForIndexStatement.get(embeddingIndexId ?? "", eventId) as ProfileBehaviorEventDbRow | undefined;
 
     return row ? mapProfileEvent(row) : null;
   }
@@ -224,6 +232,8 @@ export class SqliteProfileRepository implements ProfileRepository {
       return [];
     }
 
+    // An embedding batch names its articles. Avoid a full live-article
+    // index walk for each small batch; unary + keeps the same NULL test.
     const placeholders = input.articleIds.map(() => "?").join(", ");
     return (
       this.db
@@ -231,7 +241,7 @@ export class SqliteProfileRepository implements ProfileRepository {
           `
             ${profileEventSelect()}
             where a.id in (${placeholders})
-              and a.deleted_at is null
+              and +a.deleted_at is null
               and a.status != 'deleted'
               and f.deleted_at is null
               and f.enabled = 1
@@ -243,15 +253,14 @@ export class SqliteProfileRepository implements ProfileRepository {
   }
 
   getTopicSnapshot(articleId: string): string | null {
-    const row = this.db
-      .prepare(
-        `
-          select topic_snapshot_json as topicSnapshotJson
-          from article_behavior_summaries
-          where article_id = ?
-        `
-      )
-      .get(articleId) as { topicSnapshotJson: string | null } | undefined;
+    this.getTopicSnapshotStatement ??= this.db.prepare(
+      `
+        select topic_snapshot_json as topicSnapshotJson
+        from article_behavior_summaries
+        where article_id = ?
+      `
+    );
+    const row = this.getTopicSnapshotStatement.get(articleId) as { topicSnapshotJson: string | null } | undefined;
 
     return row?.topicSnapshotJson ?? null;
   }
@@ -263,24 +272,23 @@ export class SqliteProfileRepository implements ProfileRepository {
     now?: number;
   }): void {
     const now = input.now ?? Date.now();
-    this.db
-      .prepare(
-        `
-          insert into article_behavior_summaries (
-            article_id,
-            feed_id,
-            first_event_at,
-            last_event_at,
-            topic_snapshot_json
-          )
-          values (?, ?, ?, ?, ?)
-          on conflict(article_id) do update set
-            feed_id = excluded.feed_id,
-            last_event_at = excluded.last_event_at,
-            topic_snapshot_json = excluded.topic_snapshot_json
-        `
-      )
-      .run(input.articleId, input.feedId, now, now, input.topicSnapshotJson);
+    this.upsertTopicSnapshotStatement ??= this.db.prepare(
+      `
+        insert into article_behavior_summaries (
+          article_id,
+          feed_id,
+          first_event_at,
+          last_event_at,
+          topic_snapshot_json
+        )
+        values (?, ?, ?, ?, ?)
+        on conflict(article_id) do update set
+          feed_id = excluded.feed_id,
+          last_event_at = excluded.last_event_at,
+          topic_snapshot_json = excluded.topic_snapshot_json
+      `
+    );
+    this.upsertTopicSnapshotStatement.run(input.articleId, input.feedId, now, now, input.topicSnapshotJson);
   }
 
   listClusters(input: {
@@ -719,62 +727,74 @@ export class SqliteProfileRepository implements ProfileRepository {
   }
 
   listFeedBehaviorEvents(feedId: string): FeedBehaviorEventRow[] {
-    return this.db
-      .prepare(
-        `
-          select
-            be.event_type as eventType,
-            be.metadata_json as metadataJson,
-            coalesce(s.reading_progress, 0) as readingProgress,
-            a.title,
-            a.summary,
-            ac.content_text as contentText
-          from behavior_events be
-          join articles a on a.id = be.article_id
-          left join article_states s on s.article_id = a.id
-          left join article_contents ac on ac.article_id = a.id
-          where a.feed_id = ?
-          order by be.created_at, be.id
-        `
-      )
-      .all(feedId) as FeedBehaviorEventRow[];
+    this.listFeedBehaviorEventsStatement ??= this.db.prepare(
+      `
+        select
+          be.event_type as eventType,
+          be.metadata_json as metadataJson,
+          coalesce(s.reading_progress, 0) as readingProgress,
+          a.title,
+          a.summary,
+          ac.content_text as contentText
+        from behavior_events be
+        join articles a on a.id = be.article_id
+        left join article_states s on s.article_id = a.id
+        left join article_contents ac on ac.article_id = a.id and be.event_type = 'read_progress'
+        where a.feed_id = ?
+        order by be.created_at, be.id
+      `
+    );
+    return this.listFeedBehaviorEventsStatement.all(feedId) as FeedBehaviorEventRow[];
+  }
+
+  feedStatsMatch(input: FeedStatsInput): boolean {
+    this.feedStatsMatchStatement ??= this.db.prepare(`select 1 from feed_stats where feed_id = ?
+      and positive_score = ? and negative_score = ? and open_rate = ?
+      and favorite_rate = ? and not_interested_rate = ? and clear_positive = ?
+      and clear_negative = ? and clear_signal_count = ? and smoothed_positive_rate = ?
+      and source_confidence = ?`);
+    return this.feedStatsMatchStatement.get(
+        input.feedId, input.positiveScore, input.negativeScore, input.openRate,
+        input.favoriteRate, input.notInterestedRate, input.clearPositive ?? 0,
+        input.clearNegative ?? 0, input.clearSignalCount ?? 0, input.smoothedPositiveRate ?? 0,
+        input.sourceConfidence ?? 0
+      ) !== undefined;
   }
 
   upsertFeedStats(input: FeedStatsInput): void {
     const now = input.now ?? Date.now();
-    this.db
-      .prepare(
-        `
-          insert into feed_stats (
-            feed_id,
-            positive_score,
-            negative_score,
-            open_rate,
-            favorite_rate,
-            not_interested_rate,
-            clear_positive,
-            clear_negative,
-            clear_signal_count,
-            smoothed_positive_rate,
-            source_confidence,
-            last_calculated_at
-          )
-          values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-          on conflict(feed_id) do update set
-            positive_score = excluded.positive_score,
-            negative_score = excluded.negative_score,
-            open_rate = excluded.open_rate,
-            favorite_rate = excluded.favorite_rate,
-            not_interested_rate = excluded.not_interested_rate,
-            clear_positive = excluded.clear_positive,
-            clear_negative = excluded.clear_negative,
-            clear_signal_count = excluded.clear_signal_count,
-            smoothed_positive_rate = excluded.smoothed_positive_rate,
-            source_confidence = excluded.source_confidence,
-            last_calculated_at = excluded.last_calculated_at
-        `
-      )
-      .run(
+    this.upsertFeedStatsStatement ??= this.db.prepare(
+      `
+        insert into feed_stats (
+          feed_id,
+          positive_score,
+          negative_score,
+          open_rate,
+          favorite_rate,
+          not_interested_rate,
+          clear_positive,
+          clear_negative,
+          clear_signal_count,
+          smoothed_positive_rate,
+          source_confidence,
+          last_calculated_at
+        )
+        values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        on conflict(feed_id) do update set
+          positive_score = excluded.positive_score,
+          negative_score = excluded.negative_score,
+          open_rate = excluded.open_rate,
+          favorite_rate = excluded.favorite_rate,
+          not_interested_rate = excluded.not_interested_rate,
+          clear_positive = excluded.clear_positive,
+          clear_negative = excluded.clear_negative,
+          clear_signal_count = excluded.clear_signal_count,
+          smoothed_positive_rate = excluded.smoothed_positive_rate,
+          source_confidence = excluded.source_confidence,
+          last_calculated_at = excluded.last_calculated_at
+      `
+    );
+    this.upsertFeedStatsStatement.run(
         input.feedId,
         input.positiveScore,
         input.negativeScore,

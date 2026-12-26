@@ -213,6 +213,11 @@ export function loadDefaultMigrations(): Migration[] {
       version: "027",
       name: "recommendation_sessions",
       sql: readFileSync(recommendationSessionsPath, "utf8")
+    },
+    {
+      version: "028",
+      name: "reader_access",
+      sql: readFileSync(new URL("../migrations/028_reader_access.sql", import.meta.url), "utf8")
     }
   ];
 }

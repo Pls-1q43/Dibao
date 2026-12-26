@@ -1,6 +1,36 @@
 import { describe, expect, it } from "vitest";
 import { ApiRequestError, createDibaoApi, userMessageForError } from "./api.js";
 import { dictionaries } from "./i18n.js";
+import { startupRequests } from "./startupTiming.js";
+
+describe("startup requests", () => {
+  it("preserves a received 525 even if the gateway never finishes its page", async () => {
+    let cancelled = false;
+    const api = createDibaoApi(async () => new Response(new ReadableStream({
+      cancel() { cancelled = true; }
+    }), { status: 525 }));
+    const gate = startupRequests(5000);
+    await expect(gate.run("status", signal => api.getSetupStatus(signal, true)))
+      .rejects.toMatchObject({ status: 525, hasUserMessage: false });
+    expect(cancelled).toBe(true);
+  });
+
+  it("does not signal a session challenge from an obsolete response body", async () => {
+    let challenges = 0;
+    const gate = startupRequests(5000);
+    const api = createDibaoApi(async () => {
+      const response = new Response(null, { status: 401 });
+      response.text = async () => {
+        gate.cancel();
+        return JSON.stringify({ error: { code: "UNAUTHORIZED", message: "expired" } });
+      };
+      return response;
+    }, () => challenges++);
+    await expect(gate.run("status", signal => api.getSetupStatus(signal, true)))
+      .rejects.toMatchObject({ name: "AbortError" });
+    expect(challenges).toBe(0);
+  });
+});
 
 describe("web API client", () => {
   it("sends the selected first-run locale with credentials and persists the feed skip decision", async () => {
@@ -181,10 +211,12 @@ describe("web API client", () => {
 
     await api.getAuthSession(controller.signal);
     await api.getSetupStatus(controller.signal);
+    await api.getSetupStatus(controller.signal, true);
 
     expect(calls).toEqual([
       { path: "/api/auth/session", signal: controller.signal },
-      { path: "/api/setup/status", signal: controller.signal }
+      { path: "/api/setup/status", signal: controller.signal },
+      { path: "/api/setup/status?includeSettings=true", signal: controller.signal }
     ]);
   });
 
@@ -1287,6 +1319,7 @@ describe("web API client", () => {
     await api.markScopeRead({
       type: "search",
       q: "AI",
+      searchScope: "full_text",
       folderId: "folder_1",
       from: "2026-05-01",
       to: "2026-05-23",
@@ -1313,6 +1346,7 @@ describe("web API client", () => {
           scope: {
             type: "search",
             q: "AI",
+            searchScope: "full_text",
             folderId: "folder_1",
             from: "2026-05-01",
             to: "2026-05-23",
@@ -1900,6 +1934,31 @@ describe("web API client", () => {
       code: "PROVIDER_ERROR",
       message: "Feed parse failed"
     });
+  });
+
+  it.each([
+    [401, "UNAUTHORIZED", true],
+    [401, "AUTH_REQUIRED", true],
+    [401, "INVALID_CREDENTIALS", false],
+    [401, "PROVIDER_ERROR", false],
+    [403, "CSRF_ORIGIN_MISMATCH", false],
+    [503, "UNAUTHORIZED", false]
+  ] as const)("only reports protected-route challenges: %s %s", async (status, code, expected) => {
+    let hints = 0;
+    const message = "Authentication required";
+    const api = createDibaoApi(async () => new Response(
+      JSON.stringify({ error: { code, message } }), { status }
+    ), () => { hints += 1; });
+    await expect(api.login("reader", "test-only")).rejects.toMatchObject({ status, code });
+    await expect(api.getAuthSession()).rejects.toMatchObject({ status, code });
+    expect(hints).toBe(0);
+    await expect(api.listFeeds()).rejects.toMatchObject({ status, code });
+    expect(hints).toBe(Number(expected));
+    for (const dictionary of Object.values(dictionaries)) {
+      const messages = dictionary.errors.api;
+      expect(userMessageForError(new ApiRequestError(status, code, message), messages))
+        .toBe(expected ? messages.signInRequired : message);
+    }
   });
 
   it("returns a stable user-facing error message", () => {

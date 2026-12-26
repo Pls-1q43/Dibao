@@ -124,6 +124,7 @@ export type ReadProgressMetadata = {
 };
 
 export type ReadProgressPostOptions = {
+  clientActionId?: string;
   keepalive?: boolean;
   requireSuccess?: boolean;
 };

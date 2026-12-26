@@ -1,10 +1,12 @@
 import { generateKeyPairSync } from "node:crypto";
+import { gzipSync, gunzipSync } from "node:zlib";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   loadDefaultMigrations,
+  openReadSnapshot,
   openDatabase,
   runMigrations,
   SqliteAppSettingsRepository,
@@ -24,7 +26,7 @@ import {
 import { signPluginPackage } from "@dibao/plugin-sdk";
 import { parseOpml } from "@dibao/rss";
 import { dibaoVersion } from "@dibao/shared";
-import { buildServer as buildRealServer, getHealth } from "./app.js";
+import { buildServer as buildRealServer, getHealth, type DibaoServerInstance } from "./app.js";
 import type { HostnameResolver } from "./controlled-fetch.js";
 import type { FeedFetcher } from "./feed-refresh-service.js";
 import { foregroundActivitySignalPath } from "./foreground-activity.js";
@@ -131,6 +133,39 @@ describe("server API vertical slice", () => {
         rmSync(signalPath, { force: true });
       }
     }
+  });
+
+  it("negotiates immutable web bundles without changing decoded bytes or security headers", async () => {
+    const webDistDir = createTempDir();
+    mkdirSync(join(webDistDir, "assets"));
+    const js = "console.log('reader');";
+    writeFileSync(join(webDistDir, "assets/app.js"), js);
+    writeFileSync(join(webDistDir, "assets/app.js.gz"), gzipSync(js));
+    writeFileSync(join(webDistDir, "assets/other.css"), "body{}");
+    const db = createFixtureDatabase();
+    const app = buildServer({ db, logger: false, webDistDir });
+    try {
+      for (const encoding of ["br, GZip;q=0.5", "gzip;q=0, *", "notgzip", "gzip;q=0.000", "identity"]) {
+        const result = await app.inject({ url: "/assets/app.js", headers: { "accept-encoding": encoding } });
+        expect(result.statusCode).toBe(200);
+        expect(result.headers.vary).toBe("Accept-Encoding");
+        expect(result.headers["cache-control"]).toContain("immutable");
+        expect(result.headers["x-content-type-options"]).toBe("nosniff");
+        expect(result.headers["content-type"]).toContain("javascript");
+        if (encoding.startsWith("br,")) {
+          expect(result.headers["content-encoding"]).toBe("gzip");
+          expect(gunzipSync(result.rawPayload).toString()).toBe(js);
+        } else {
+          expect(result.headers["content-encoding"]).toBeUndefined();
+          expect(result.body).toBe(js);
+        }
+      }
+      const headers = { "accept-encoding": "gzip" };
+      const head = await app.inject({ method: "HEAD", url: "/assets/app.js", headers });
+      expect(head.headers["content-encoding"]).toBe("gzip");
+      expect(head.body).toBe("");
+      expect((await app.inject({ url: "/assets/other.css", headers })).body).toBe("body{}");
+    } finally { await app.close(); db.close(); }
   });
 
   it("records foreground activity for login requests", async () => {
@@ -2247,6 +2282,14 @@ describe("server API vertical slice", () => {
 
       expect(status.statusCode, status.body).toBe(200);
       expect(status.headers["cache-control"]).toBe("no-store");
+      const url = "/api/setup/status?includeSettings=true";
+      expect((await app.inject({ method: "GET", url })).statusCode).toBe(401);
+      const headers = { cookie: cookieHeaderFromSetCookie(setup.headers["set-cookie"]) };
+      const combined = await app.inject({ method: "GET", url, headers });
+      const settings = await app.inject({ method: "GET", url: "/api/settings", headers });
+      expect(combined.headers["cache-control"]).toBe("no-store");
+      expect(settings.statusCode).toBe(200);
+      expect(combined.json().data).toEqual({ ...status.json().data, settings: settings.json().data });
       expect(status.json()).toEqual({
         data: {
           setupCompleted: true,
@@ -2359,6 +2402,35 @@ describe("server API vertical slice", () => {
           }
         }
       });
+    } finally {
+      await app.close();
+      db.close();
+    }
+  });
+
+  it("counts disabled feeds in setup but excludes the last soft-deleted feed", async () => {
+    const db = createEmptyDatabase();
+    const feeds = new SqliteFeedRepository(db);
+    // Setup reconciles official plugins on each call. Hold updatedAt constant across POST and GET.
+    const now = 1_796_500_000_000;
+    const app = buildRealServer({ db, logger: false, cookieSecure: false, now: () => now });
+    try {
+      const setup = await postJson(app, "/api/auth/setup", {
+        username: "Test", password: "test-password", telemetryEnabled: false
+      });
+      const cookie = cookieHeaderFromSetCookie(setup.headers["set-cookie"]);
+      const status = async () => {
+        const response = await app.inject({ method: "GET", url: "/api/setup/status", headers: { cookie } });
+        expect(response.statusCode).toBe(200);
+        return response.json().data;
+      };
+      feeds.upsert({ id: "off", title: "Off", feedUrl: "https://example.com/off.xml", enabled: false, now });
+      expect(await status()).toMatchObject({ hasFeeds: true, sourcesCompleted: true });
+      expect(feeds.softDelete("off", now)).toBe(true);
+      expect(await status()).toMatchObject({ hasFeeds: false, sourcesCompleted: false });
+      const skipped = await injectJsonWithCookie(app, "POST", "/api/setup/sources/skip", cookie, {});
+      expect(skipped.statusCode).toBe(200);
+      expect(await status()).toEqual(skipped.json().data);
     } finally {
       await app.close();
       db.close();
@@ -3106,6 +3178,8 @@ describe("server API vertical slice", () => {
         headers: { cookie }
       });
       expect(setupStatus.statusCode, setupStatus.body).toBe(200);
+      const combined = await app.inject({ method: "GET", url: "/api/setup/status?includeSettings=true", headers: { cookie } });
+      expect(combined.json().data).not.toHaveProperty("settings");
       expect(setupStatus.json()).toMatchObject({
         data: {
           derivedDataUpgrade: {
@@ -3172,6 +3246,8 @@ describe("server API vertical slice", () => {
         headers: { cookie }
       });
       expect(setupStatus.statusCode, setupStatus.body).toBe(200);
+      const combined = await app.inject({ method: "GET", url: "/api/setup/status?includeSettings=true", headers: { cookie } });
+      expect(combined.json().data).not.toHaveProperty("settings");
       expect(setupStatus.json()).toMatchObject({
         data: {
           coreDatabaseMigration: {
@@ -3507,6 +3583,110 @@ describe("server API vertical slice", () => {
           }
         }
       });
+    } finally {
+      await app.close();
+      db.close();
+    }
+  });
+
+  it.each([true, false])("limits only vector follow-up on a dedicated worker during reading (worker=%s)", async (dedicatedBackgroundWorker) => {
+    const databasePath = tempDatabasePath();
+    const db = openDatabase(databasePath, { migrate: true });
+    const jobs = new SqliteJobRepository(db);
+    let now = 11_000;
+    const app = buildServer({ db, databasePath, logger: false, now: () => now, dedicatedBackgroundWorker,
+      recordForegroundActivity: true, foregroundQuietWindowMs: 30_000, foregroundActivityWriteThrottleMs: 0 });
+    const drain = (app as DibaoServerInstance).drainBackgroundJobsNow!;
+    try {
+      for (const [id, priority] of [["vector", -19], ["ordinary", -20]] as const) {
+        jobs.enqueue({ id, type: "ranking_recalculate", priority, now: 1000, runAfter: 11_000 });
+      }
+      await app.inject({ method: "GET", url: "/api/auth/session" });
+      await drain();
+      expect(jobs.findById("ordinary")).toMatchObject({ attempts: 0, runAfter: 41_000 });
+      expect(jobs.findById("vector")).toMatchObject({ attempts: 0, runAfter: dedicatedBackgroundWorker ? 17_000 : 41_000 });
+      now = 17_000;
+      await app.inject({ method: "GET", url: "/api/auth/session" });
+      await drain();
+      expect(jobs.findById("vector")?.status).toBe(dedicatedBackgroundWorker ? "succeeded" : "queued");
+      expect(jobs.findById("ordinary")?.status).toBe("queued");
+      now = 47_001;
+      await drain();
+      expect(jobs.countByTypeAndStatus("ranking_recalculate", "succeeded")).toBe(2);
+    } finally { await app.close(); db.close(); }
+  });
+
+  it.each([true, false])("bounds continuous foreground deferral only off the HTTP event loop (worker=%s)", async (dedicatedBackgroundWorker) => {
+    const databasePath = tempDatabasePath();
+    const db = openDatabase(databasePath, { migrate: true });
+    const feeds = new SqliteFeedRepository(db);
+    const articles = new SqliteArticleRepository(db);
+    const jobs = new SqliteJobRepository(db);
+    const { index } = createActiveEmbeddingDiagnosticsFixture(db, { providerTestStatus: "success" });
+    const createdAt = 5000;
+    let now = 110_000;
+    let feedRefreshes = 0;
+    let providerCalls = 0;
+    feeds.upsert({ id: "feed_fair", title: "Fair", feedUrl: "https://example.com/feed.xml", now: createdAt });
+    articles.upsert({
+      id: "article_fair", feedId: "feed_fair", url: "https://example.com/article", title: "Eligible unread article",
+      discoveredAt: createdAt, dedupeKey: "fair", now: createdAt
+    });
+    new SqliteVecVectorStore(db).upsertArticleVector({
+      articleId: "article_fair", embeddingIndexId: index.id, vector: [1, 0, 0],
+      contentHash: `article_fair:${createdAt}`, now: createdAt
+    });
+    const app = buildServer({
+      db, databasePath, logger: false, now: () => now, dedicatedBackgroundWorker,
+      recordForegroundActivity: true, foregroundQuietWindowMs: 30_000,
+      foregroundActivityWriteThrottleMs: 0, jobRunnerMaxJobsPerDrain: 5,
+      feedFetcher: async () => {
+        feedRefreshes += 1;
+        return new Response('<rss version="2.0"><channel><title>Fair</title><link>https://example.com/</link><description>Fixture</description></channel></rss>');
+      },
+      embeddingFetcher: async () => { providerCalls += 1; throw new Error("Unexpected embedding call"); }
+    });
+    const drain = (app as DibaoServerInstance).drainBackgroundJobsNow!;
+    const list = () => app.inject({ method: "GET", url: "/api/articles?view=recommended&unreadOnly=true" });
+    const queue = (prefix: string, count: number, enqueuedAt: number) => {
+      for (let i = 0; i < count; i++) {
+        jobs.enqueue({
+          id: `${prefix}_${i}`, type: "feed_refresh", payloadJson: JSON.stringify({ feedId: "feed_fair" }), now: enqueuedAt
+        });
+      }
+    };
+    try {
+      // An eligible article has a stored embedding but no canonical rank yet.
+      // Recovery must reuse that vector without queueing or calling a provider.
+      expect((await list()).json().data).toEqual([]);
+      jobs.enqueue({ id: "job_rank_fair", type: "ranking_recalculate", priority: -20, now: createdAt });
+      queue("refresh_old", 12, createdAt);
+      await expect(drain()).resolves.toBe(5);
+      expect(jobs.findById("job_rank_fair")).toMatchObject({
+        status: "queued", attempts: 0, runAfter: dedicatedBackgroundWorker ? 125_000 : 140_000
+      });
+      expect(feedRefreshes).toBe(0);
+
+      now = dedicatedBackgroundWorker ? 125_000 : 140_000;
+      expect((await list()).statusCode).toBe(200); // User is still reading; extends quiet window again.
+      queue("refresh_new", 10, now);
+      await expect(drain()).resolves.toBe(5);
+      if (dedicatedBackgroundWorker) {
+        expect(jobs.findById("job_rank_fair")).toMatchObject({ status: "succeeded", attempts: 1 });
+        expect(feedRefreshes).toBe(4);
+        expect(jobs.countByTypeAndStatus("feed_refresh", "succeeded")).toBe(4);
+        const recovered = await list();
+        expect(recovered.statusCode, recovered.body).toBe(200);
+        expect(recovered.json().data).toEqual([expect.objectContaining({ id: "article_fair" })]);
+        const inventory = await app.inject({ method: "GET", url: "/api/recommendation/inventory?unreadOnly=true" });
+        expect(inventory.json().data).toMatchObject({ sortedCount: 1, fallbackCount: 0 });
+      } else {
+        expect(jobs.findById("job_rank_fair")).toMatchObject({ status: "queued", attempts: 0, runAfter: 170_000 });
+        expect(feedRefreshes).toBe(0);
+      }
+      expect(providerCalls).toBe(0);
+      expect(jobs.countByTypeAndStatus("embedding_generate", "queued")).toBe(0);
+      expect(jobs.countByTypeAndStatus("feed_refresh", "queued")).toBeGreaterThan(0);
     } finally {
       await app.close();
       db.close();
@@ -7066,6 +7246,58 @@ describe("server API vertical slice", () => {
     }
   });
 
+  it("proves global unread visibility for disabled, missing, restored and overflow sources", () => {
+    const file = join(createTempDir(), "count.sqlite");
+    const db = openDatabase(file, { migrate: true });
+    const reader = openReadSnapshot(file);
+    try {
+      const repo = new SqliteArticleRepository(db);
+      const sliced = new SqliteArticleRepository(reader);
+      const count = () => reader.transaction(() => {
+        const total = [...sliced.globalUnreadBatches()].reduce((sum, n) => sum + n, 0);
+        expect(total).toBe(repo.list({ view: "latest", limit: 1 }).unreadCount);
+        return total;
+      })();
+      expect(count()).toBe(0);
+      db.exec(`insert into feeds(id, title, feed_url, enabled, created_at, updated_at)
+        values ('a','A','https://example.org/a',0,1,1), ('z','Z','https://example.org/z',1,1,1);
+        insert into articles(id, feed_id, title, url, discovered_at, dedupe_key, created_at, updated_at)
+        values ('','a','A','a',1,'a',1,1), ('b','z','B','b',1,'b',1,1)`);
+      expect(count()).toBe(2);
+      db.exec("update feeds set deleted_at = 2 where id = 'z'");
+      expect(count()).toBe(1);
+      db.exec("update feeds set deleted_at = null; insert into article_states(article_id, updated_at) values ('',3)");
+      expect(count()).toBe(1);
+      db.exec("pragma foreign_keys = off; update articles set feed_id='missing' where id = 'b'; pragma foreign_keys = on");
+      expect(count()).toBe(0);
+      db.exec(`update articles set feed_id='z' where id = 'b';
+        with recursive seq(i) as (select 1 union all select i+1 from seq where i<2050)
+        insert into feeds(id, title, feed_url, created_at, updated_at)
+          select 'm'||i, 'M', 'https://example.org/m'||i, 1, 1 from seq;
+        insert into articles(id, feed_id, title, url, discovered_at, dedupe_key, created_at, updated_at)
+          select id, id, title, feed_url, 1, id, 1, 1 from feeds where id like 'm%';
+        update feeds set deleted_at = 5 where id = 'z'`);
+      expect(count()).toBe(2050);
+      db.exec("update feeds set deleted_at = null");
+      expect(count()).toBe(2051);
+      db.exec(`with recursive seq(i) as (select 1 union all select i+1 from seq where i<6140)
+        insert into articles(id, feed_id, title, url, discovered_at, dedupe_key, created_at, updated_at)
+          select '读'||i, 'a', 'T', 'u'||i, 1, 'k'||i, 1, 1 from seq`);
+      // Exactly two ranges. Deleting the feed on a different connection
+      // between batches must not change the second half of this snapshot.
+      reader.transaction(() => {
+        const scan = sliced.globalUnreadBatches();
+        const first = scan.next();
+        expect(first).toEqual({ done: false, value: 4095 });
+        db.exec("update feeds set deleted_at=9 where id='a'");
+        expect([...scan]).toEqual([4096]);
+      })();
+      expect(count()).toBe(2051);
+      db.exec("update articles set id=null where id='b'");
+      expect(count()).toBe(2051);
+    } finally { reader.close(); db.close(); }
+  });
+
   it("soft deletes feeds and removes their articles from API lists", async () => {
     const db = createFixtureDatabase();
     const app = buildServer({ db, logger: false, now: () => 9000 });
@@ -9323,6 +9555,62 @@ describe("server API vertical slice", () => {
       expect(unread.json().meta).toEqual({ unreadCount: 0 });
       expect(countTable(db, "behavior_events")).toBe(0);
       expect(countTable(db, "reader_command_events")).toBe(1);
+    } finally {
+      await app.close();
+      db.close();
+    }
+  });
+
+  it("previews and marks only the submitted search mode, defaulting legacy commands to title and summary", async () => {
+    const db = createEmptyDatabase();
+    const feeds = new SqliteFeedRepository(db);
+    const articles = new SqliteArticleRepository(db);
+    const app = buildServer({ db, logger: false, now: () => 8000 });
+    const endpoint = "/api/reader/commands/mark-scope-read";
+    try {
+      feeds.upsert({ id: "scope_feed", title: "Scope Feed", feedUrl: "https://example.com/scope.xml", now: 1000 });
+      for (const [id, title, summary, body] of [
+        ["scope_title", "Plumwatch", "A plain summary", "A plain body"],
+        ["scope_summary", "A plain title", "Plumwatch", "A plain body"],
+        ["scope_body", "Another title", "A plain summary", "Plumwatch and 这是月蚀简报的正文。"]
+      ]) {
+        articles.upsert({ id, feedId: "scope_feed", url: `https://example.com/${id}`, title, summary, dedupeKey: id, now: 1000 });
+        articles.upsertContent({ articleId: id, contentText: body, extractionStatus: "success", now: 1000 });
+      }
+      const scope = { type: "search", q: "plumwatch", feedId: "scope_feed", state: "unread" };
+      for (const value of [null, "", "full", 1, true, ["full_text"], {}]) {
+        for (const path of [endpoint, `${endpoint}/preview`]) {
+          const rejected = await postJson(app, path, { scope: { ...scope, searchScope: value } });
+          expect(rejected.statusCode).toBe(400);
+          expect(rejected.json().error).toMatchObject({ code: "VALIDATION_ERROR", details: { field: "scope.searchScope" } });
+        }
+      }
+      expect(countTable(db, "reader_command_events")).toBe(0);
+      expect(getArticleStateRow(db, "scope_title")).toBeUndefined();
+      expect(getArticleStateRow(db, "scope_summary")).toBeUndefined();
+      expect(getArticleStateRow(db, "scope_body")).toBeUndefined();
+
+      const preview = (part: Record<string, unknown>) => postJson(app, `${endpoint}/preview`, { scope: { ...scope, ...part } });
+      const mark = (part: Record<string, unknown>) => postJson(app, endpoint, { scope: { ...scope, ...part } });
+      const plenary = await preview({ searchScope: "full_text" });
+      expect(plenary.statusCode).toBe(200);
+      expect(plenary.json().data.markedReadCount).toBe(3);
+      expect((await preview({})).json().data.markedReadCount).toBe(2);
+      const defaultWrite = await mark({});
+      expect(defaultWrite.statusCode).toBe(200);
+      expect(defaultWrite.json().data.markedReadCount).toBe(2);
+      expect(getArticleStateRow(db, "scope_title")).toMatchObject({ readAt: 8000 });
+      expect(getArticleStateRow(db, "scope_summary")).toMatchObject({ readAt: 8000 });
+      expect(getArticleStateRow(db, "scope_body")).toBeUndefined();
+      expect((await preview({ searchScope: "default" })).json().data.markedReadCount).toBe(0);
+      expect((await preview({ q: "月蚀简报", searchScope: "full_text" })).json().data.markedReadCount).toBe(1);
+      const fullWrite = await mark({ q: "月蚀简报", searchScope: "full_text" });
+      expect(fullWrite.statusCode).toBe(200);
+      expect(fullWrite.json().data.markedReadCount).toBe(1);
+      expect(getArticleStateRow(db, "scope_body")).toMatchObject({ readAt: 8000 });
+      expect((await mark({ searchScope: "full_text" })).json().data.markedReadCount).toBe(0);
+      expect(countTable(db, "reader_command_events")).toBe(3);
+      expect(countTable(db, "behavior_events")).toBe(0);
     } finally {
       await app.close();
       db.close();

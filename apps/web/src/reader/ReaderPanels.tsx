@@ -12,7 +12,6 @@ const ARTICLE_ROW_ESTIMATED_HEIGHT = 164;
 const ARTICLE_ROW_OVERSCAN = 8;
 const ARTICLE_LIST_VIRTUALIZATION_THRESHOLD = 80;
 const PASSIVE_IGNORE_SCROLL_DELTA_PX = 24;
-const sanitizedArticleHtmlCache = new Map<string, string>();
 
 export type PluginActionButton = PluginContributions["actions"][number] & {
   pluginId: string;
@@ -2267,23 +2266,99 @@ function articleItemClassName(article: ArticleListItem, selectedArticleId: strin
   return status === "read" || status === "ignored" ? styles.articleItemRead : styles.articleItem;
 }
 
-const ArticleHtmlBody = memo(function ArticleHtmlBody(props: {
-  safeHtml: string | null;
+// UI provenance only. A successful detail can genuinely contain plain text
+// or only its summary; the list preview is a different kind of fallback.
+export type ReaderArticleDetail = ArticleDetail & { readerListPreview?: true };
+
+type ReaderProgressViewport = Pick<HTMLElement, "scrollTop" | "scrollHeight" | "clientHeight">;
+
+type ReaderProgressPosition = {
+  articleId: string;
+  viewport: ReaderProgressViewport;
+  top: number;
+};
+
+const ArticleHtmlBody = memo(function ArticleHtmlBody({
+  articleId, html, articleUrl, fallback, isListPreview, progressPosition, resumeAt
+}: {
+  articleId: string;
+  html: string | null;
+  articleUrl: ArticleDetail["url"];
   fallback: string;
+  isListPreview: boolean;
+  resumeAt: number;
+  progressPosition: RefObject<ReaderProgressPosition | null>;
 }) {
-  if (props.safeHtml) {
+  const baseUrl = articleUrl ?? (typeof window === "undefined" ? undefined : window.location.origin);
+  const [result, setResult] = useState<{
+    articleId: string;
+    html: string;
+    baseUrl: typeof baseUrl;
+    safeHtml: string;
+  } | null>(null);
+
+  useEffect(() => {
+    setResult(null);
+    if (!html) return;
+
+    let cancelled = false;
+    const timeoutId = window.setTimeout(() => {
+      if (cancelled) return;
+      setResult({ articleId, html, baseUrl, safeHtml: sanitizeArticleHtml(html, baseUrl) });
+    }, 0);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timeoutId);
+    };
+  }, [articleId, html, baseUrl]);
+
+  // Effects run after commit. Never pair a previous result with the new title or revision,
+  // even on the first render before the previous timer is cleaned up.
+  const matchingResult = result?.articleId === articleId && result.html === html && result.baseUrl === baseUrl
+    ? result
+    : null;
+  const safeHtml = matchingResult?.safeHtml ?? null;
+  const ready = !isListPreview && (!html || matchingResult !== null);
+  const fallbackRevision = safeHtml ? null : fallback;
+  // The ref is attached at commit, after the matching DOM is installed. A
+  // different article, revision or base gets a new position, not the previous
+  // body's scroll accounting. Detaching it also covers the pending fallback.
+  const restored = useRef<string | null>(null);
+  const initialMount = useRef(true);
+  useLayoutEffect(() => {
+    const body = progressPosition.current;
+    if (initialMount.current && body?.articleId === articleId) {
+      body.viewport.scrollTop = body.top = 0;
+    }
+    initialMount.current = false;
+    if (!ready || body?.articleId !== articleId || restored.current === articleId) return;
+    restored.current = articleId;
+    const viewport = body.viewport;
+    if (viewport.scrollTop === 0 && resumeAt > 0 && resumeAt < 0.9) {
+      viewport.scrollTop = Math.max(0, Math.round(resumeAt * viewport.scrollHeight) - viewport.clientHeight);
+      body.top = viewport.scrollTop;
+    }
+  }, [ready, articleId, progressPosition, resumeAt]);
+  const rememberBody = useCallback((node: HTMLDivElement | null) => {
+    const viewport = node?.closest<HTMLElement>('[data-testid="reader-scroll-container"]');
+    progressPosition.current = ready && viewport
+      ? { articleId, viewport, top: viewport.scrollTop }
+      : null;
+  }, [articleId, html, baseUrl, fallbackRevision, ready, progressPosition]);
+  if (safeHtml) {
     return (
       <div
         className={styles.readerBody}
-        dangerouslySetInnerHTML={{ __html: props.safeHtml }}
+        ref={rememberBody}
+        dangerouslySetInnerHTML={{ __html: safeHtml }}
         onErrorCapture={handleReaderMediaError}
       />
     );
   }
 
   return (
-    <div className={styles.readerBody}>
-      <p>{props.fallback}</p>
+    <div className={styles.readerBody} ref={rememberBody}>
+      <p>{fallback}</p>
     </div>
   );
 });
@@ -2300,7 +2375,9 @@ function handleReaderMediaError(event: SyntheticEvent<HTMLDivElement>): void {
 
 export function ArticleDetailPanel(props: {
   actionError: string | null;
-  article: ArticleDetail | null;
+  openFailed?: boolean;
+  progressNotice?: { progress: number; busy: boolean } | null;
+  article: ReaderArticleDetail | null;
   articleView: ArticleView;
   detailError: string | null;
   explanation: RankExplanation | null;
@@ -2313,7 +2390,11 @@ export function ArticleDetailPanel(props: {
   onPluginAction?: (action: PluginActionButton, context: PluginActionContext) => void;
   onBackToList: () => void;
   onCloseExplanation: () => void;
+  onEnterImmersive?: () => void;
+  onExitImmersive?: () => void;
+  immersive?: boolean;
   onLoadRelatedArticles?: () => void;
+  onNavigateArticle?: (articleId: string) => void;
   onOpenExplanation: () => void;
   onOpenRelatedSearch?: () => void;
   onRetryPersonalizedRelated?: () => void;
@@ -2331,10 +2412,12 @@ export function ArticleDetailPanel(props: {
   readerSettings: ReaderSettings;
   relatedDiscovery?: ReaderDiscoveryPanelState;
   personalizedDiscovery?: ReaderDiscoveryPanelState;
+  previousArticleId?: string | null;
+  nextArticleId?: string | null;
 }) {
   const { t, formatArticleDate } = useI18n();
   const readerPanelRef = useRef<HTMLElement>(null);
-  const [safeHtml, setSafeHtml] = useState<string | null>(null);
+  const progressPosition = useRef<ReaderProgressPosition | null>(null);
   const sourceNotice = props.article ? contentSourceNotice(props.article, t) : null;
   const showReaderActions = useReaderActionVisibility(readerPanelRef, props.article?.id ?? null);
   const canExplainDetail = !props.isOffline && shouldLoadRankExplanation(props.articleView);
@@ -2343,38 +2426,9 @@ export function ArticleDetailPanel(props: {
   useReaderReadProgress({
     article: props.article,
     onReadProgress: props.onReadProgress,
-    scrollContainerRef: readerPanelRef
+    scrollContainerRef: readerPanelRef,
+    progressPosition
   });
-
-  useEffect(() => {
-    const article = props.article;
-    if (!article?.contentHtml) {
-      setSafeHtml(null);
-      return;
-    }
-
-    const cacheKey = `${article.id}:${article.contentHtml.length}:${article.url}`;
-    const cached = sanitizedArticleHtmlCache.get(cacheKey);
-    if (cached) {
-      setSafeHtml(cached);
-      return;
-    }
-
-    let cancelled = false;
-    setSafeHtml(null);
-    const timeoutId = window.setTimeout(() => {
-      const nextSafeHtml = sanitizeArticleHtml(article.contentHtml ?? "", article.url);
-      sanitizedArticleHtmlCache.set(cacheKey, nextSafeHtml);
-      if (!cancelled) {
-        setSafeHtml(nextSafeHtml);
-      }
-    }, 0);
-
-    return () => {
-      cancelled = true;
-      window.clearTimeout(timeoutId);
-    };
-  }, [props.article?.contentHtml, props.article?.id, props.article?.url]);
 
   return (
     <section
@@ -2384,6 +2438,57 @@ export function ArticleDetailPanel(props: {
       style={readerStyleFor(props.readerSettings)}
       aria-labelledby="reader-title"
     >
+      {props.article && props.onNavigateArticle && props.immersive ? (
+        <div className={styles.readerNavOverlay} data-testid="immersive-nav">
+          <button
+            aria-label={t.reader.previousArticle}
+            className={classNames(styles.readerNavButton, styles.readerNavPrevious)}
+            disabled={!props.previousArticleId}
+            onClick={() => {
+              if (props.previousArticleId) {
+                props.onNavigateArticle?.(props.previousArticleId);
+              }
+            }}
+            title={t.reader.previousArticle}
+            type="button"
+          >
+            <svg aria-hidden="true" focusable="false" viewBox="0 0 24 24" width="18" height="18">
+              <path
+                d="m15 5-7 7 7 7"
+                fill="none"
+                stroke="currentColor"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+                strokeWidth="1.8"
+              />
+            </svg>
+          </button>
+          <button
+            aria-label={t.reader.nextArticle}
+            className={classNames(styles.readerNavButton, styles.readerNavNext)}
+            disabled={!props.nextArticleId}
+            onClick={() => {
+              if (props.nextArticleId) {
+                props.onNavigateArticle?.(props.nextArticleId);
+              }
+            }}
+            title={t.reader.nextArticle}
+            type="button"
+          >
+            <svg aria-hidden="true" focusable="false" viewBox="0 0 24 24" width="18" height="18">
+              <path
+                d="m9 5 7 7-7 7"
+                fill="none"
+                stroke="currentColor"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+                strokeWidth="1.8"
+              />
+            </svg>
+          </button>
+        </div>
+      ) : null}
+
       {props.isDetailLoading && !props.article ? <ReaderSkeleton /> : null}
 
       {!props.isDetailLoading && props.detailError ? (
@@ -2428,9 +2533,32 @@ export function ArticleDetailPanel(props: {
         <article className={styles.reader} data-reader-theme={props.readerSettings.theme}>
           <header className={styles.readerHeader}>
             <div className={styles.readerHeaderActions}>
-              <button className={styles.secondaryButton} onClick={props.onBackToList} type="button">
-                {t.reader.backToList}
-              </button>
+              <div className={styles.readerHeaderActionsStart}>
+                <button className={styles.secondaryButton} onClick={props.onBackToList} type="button">
+                  {t.reader.backToList}
+                </button>
+                {props.immersive ? (
+                  <button
+                    className={classNames(styles.immersiveButton, styles.readerImmersiveToggle)}
+                    data-testid="reader-exit-immersive"
+                    onClick={props.onExitImmersive}
+                    title={t.reader.exitImmersive}
+                    type="button"
+                  >
+                    {t.reader.exitImmersive}
+                  </button>
+                ) : props.onEnterImmersive ? (
+                  <button
+                    className={classNames(styles.secondaryButton, styles.readerImmersiveToggle)}
+                    data-testid="reader-enter-immersive"
+                    onClick={props.onEnterImmersive}
+                    title={t.reader.enterImmersive}
+                    type="button"
+                  >
+                    {t.reader.enterImmersive}
+                  </button>
+                ) : null}
+              </div>
               {originalArticleUrl && !props.isOffline ? (
                 <a
                   className={styles.secondaryButton}
@@ -2451,7 +2579,7 @@ export function ArticleDetailPanel(props: {
                 </button>
               ) : null}
             </div>
-            <h2 id="reader-title">{props.article.title}</h2>
+            <h2 id="reader-title" tabIndex={-1}>{props.article.title}</h2>
             <p>
               {t.reader.meta(
                 props.article.feedTitle,
@@ -2481,9 +2609,30 @@ export function ArticleDetailPanel(props: {
             </div>
           </header>
 
+          {(props.openFailed || props.progressNotice) && !props.article.readerListPreview ? (
+            <div
+              key={`${props.article.id}:${props.openFailed}:${props.progressNotice?.progress}:${props.progressNotice?.busy}`}
+              className={styles.progressNotice}
+              data-testid={props.progressNotice ? "reader-progress-notice" : "reader-open-notice"}
+            >
+              <div className={styles.actionError} role="alert">
+                {props.openFailed ? t.actions.errors.open : null}
+                {props.openFailed && props.progressNotice ? "　" : null}
+                {props.progressNotice ? <>{formatPercent(props.progressNotice.progress)} · {t.feedManagement.actions.save} · {props.progressNotice.busy
+                  ? `${t.fullContentPreview.statuses.failed}　${t.errors.api.databaseBusy}`
+                  : t.offlineReading.metrics.unknown}</> : null}
+              </div>
+            </div>
+          ) : null}
           <ArticleHtmlBody
+            articleId={props.article.id}
+            articleUrl={props.article.url}
+            key={props.article.id}
+            resumeAt={props.article.state.read ? 0 : props.article.state.readingProgress}
+            isListPreview={props.article.readerListPreview === true}
+            progressPosition={progressPosition}
             fallback={props.article.contentText ?? props.article.summary ?? t.reader.noContent}
-            safeHtml={safeHtml}
+            html={props.article.contentHtml}
           />
           <ArticleActionControls
             actionError={null}
@@ -3342,6 +3491,8 @@ type ReadProgressSession = {
   startedAt: number;
   throttleTimer: number | null;
   pendingWrites: Set<Promise<void>>;
+  lastFailure?: { progress: ReadProgressThreshold; error: unknown };
+  checkpoints: Map<number, { id: string; metadata: ReadProgressMetadata }>;
 };
 
 function useReaderReadProgress(props: {
@@ -3353,6 +3504,7 @@ function useReaderReadProgress(props: {
     options?: ReadProgressPostOptions
   ) => void | Promise<void>;
   scrollContainerRef: RefObject<HTMLElement | null>;
+  progressPosition: RefObject<ReaderProgressPosition | null>;
 }) {
   const onReadProgressRef = useRef(props.onReadProgress);
 
@@ -3379,14 +3531,20 @@ function useReaderReadProgress(props: {
       sentThresholds: sentThresholdsForProgress(article.state.readingProgress),
       startedAt: now,
       throttleTimer: null,
+      checkpoints: new Map(),
       pendingWrites: new Set()
     };
 
-    scrollContainer.scrollTop = 0;
+    const position = props.progressPosition.current;
+    if (position?.articleId !== session.articleId) scrollContainer.scrollTop = 0;
+    if (position?.articleId === session.articleId && position.viewport === scrollContainer) {
+      position.top = scrollContainer.scrollTop;
+    }
 
     function handleScroll() {
       updateReadProgressActiveDuration(session);
-      const progress = progressForScrollContainer(scrollContainer);
+      const progress = progressFromReaderScroll(props.progressPosition.current, session.articleId, scrollContainer);
+      if (progress === null) return;
       const threshold = thresholdForProgress(progress);
       if (threshold) {
         session.highestReached = maxThreshold(session.highestReached, threshold);
@@ -3417,9 +3575,14 @@ function useReaderReadProgress(props: {
     window.addEventListener("pagehide", handlePageHide);
     const stopPreparing = desktopBridge()?.onPrepareToQuit(async () => {
       updateReadProgressActiveDuration(session);
-      await flushReadProgress(session, false, (id, progress, metadata) =>
-        onReadProgressRef.current(id, progress, metadata, { requireSuccess: true }));
+      if (session.lastFailure && session.lastFailure.progress === session.highestReached) {
+        session.pendingProgress = session.lastFailure.progress;
+        session.sentThresholds.delete(session.lastFailure.progress);
+      }
+      await flushReadProgress(session, false, (id, progress, metadata, options) =>
+        onReadProgressRef.current(id, progress, metadata, { ...options, requireSuccess: true }));
       await Promise.all([...session.pendingWrites]);
+      if (session.lastFailure) throw session.lastFailure.error;
       clearReadProgressTimer(session);
     });
 
@@ -3434,10 +3597,23 @@ function useReaderReadProgress(props: {
       flushReadProgress(session, true, onReadProgressRef.current);
       clearReadProgressTimer(session);
     };
-  }, [props.article?.id, props.scrollContainerRef]);
+  }, [props.article?.id, props.scrollContainerRef, props.progressPosition]);
 }
 
-function progressForScrollContainer(container: HTMLElement): number {
+export function progressFromReaderScroll(
+  body: ReaderProgressPosition | null, articleId: string, viewport: ReaderProgressViewport
+): number | null {
+  if (body?.articleId !== articleId || body.viewport !== viewport) return null;
+  const previous = body.top;
+  body.top = viewport.scrollTop;
+  // A reset event can arrive after the true body has already committed.
+  // The new revision starts at the recorded offset; only reading farther can
+  // cross a threshold. Native wheel, touch, keyboard and scrollbar all agree.
+  if (body.top <= previous) return null;
+  return progressForScrollContainer(viewport);
+}
+
+function progressForScrollContainer(container: ReaderProgressViewport): number {
   if (container.scrollHeight <= container.clientHeight) {
     return 1;
   }
@@ -3558,13 +3734,23 @@ function sendReadProgress(
   session.lastSentAt = now;
   session.pendingProgress = null;
   markSentThresholds(session, progress);
-  const result = onReadProgress(session.articleId, progress, readProgressMetadata(session, now), {
-    keepalive
+  let checkpoint = session.checkpoints.get(progress);
+  if (!checkpoint) {
+    const bytes = crypto.getRandomValues(new Uint8Array(16));
+    const id = Array.from(bytes, b => b.toString(16).padStart(2, "0")).join("");
+    checkpoint = { id, metadata: readProgressMetadata(session, now) };
+    session.checkpoints.set(progress, checkpoint);
+  }
+  const result = onReadProgress(session.articleId, progress, checkpoint.metadata, {
+    clientActionId: checkpoint.id, keepalive
   });
   if (result) {
-    const saved = result.catch(error => {
-      session.pendingProgress = maxThreshold(session.pendingProgress, progress);
-      for (const threshold of session.sentThresholds) { if (threshold >= progress) session.sentThresholds.delete(threshold); }
+    const saved = result.then(() => {
+      if (session.lastFailure && progress >= session.lastFailure.progress) session.lastFailure = undefined;
+    }, error => {
+      // Do not turn a definitive rejection into a late write on unmount.
+      // Only the explicit desktop quit handshake may ask for another attempt.
+      if (session.highestReached === progress) session.lastFailure = { progress, error };
       throw error;
     });
     session.pendingWrites.add(saved);

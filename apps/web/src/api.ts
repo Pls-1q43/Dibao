@@ -1,3 +1,5 @@
+import { gateTrace } from "./startupTiming.js";
+
 export type ApiPage = {
   nextCursor: string | null;
 };
@@ -365,6 +367,7 @@ export type ReaderCommandScope =
   | {
       type: "search";
       q: string;
+      searchScope?: "default" | "full_text";
       feedId?: string | null;
       folderId?: string | null;
       from?: string | null;
@@ -1295,6 +1298,7 @@ export type ApiErrorMessages = {
   requestFailed: string;
   requestTimeout: string;
   databaseBusy: string;
+  signInRequired: string;
   httpError: (status: number) => string;
 };
 
@@ -1373,7 +1377,24 @@ function pluginApiRequestPath(pluginId: string, path: string): string {
   return requestPath;
 }
 
-export function createDibaoApi(fetcher: ApiFetch = fetch) {
+// Only Dibao's protected-route challenge is a session hint. Login failures,
+// CSRF rejections and provider/plugin credentials have separate meanings.
+export function isSessionChallenge(error: unknown): boolean {
+  return error instanceof ApiRequestError && error.status === 401 &&
+    (error.code === "UNAUTHORIZED" || error.code === "AUTH_REQUIRED");
+}
+
+export function createDibaoApi(fetcher: ApiFetch = fetch, onChallenge?: () => void) {
+  function failure(path: string, status: number, payload: unknown): ApiRequestError {
+    const apiError = isApiErrorPayload(payload) ? payload.error : null;
+    const error = new ApiRequestError(
+      status, apiError?.code ?? "INTERNAL_ERROR", apiError?.message ?? "",
+      apiError?.details, Boolean(apiError?.message)
+    );
+    if (isSessionChallenge(error) && !path.startsWith("/api/auth/")) onChallenge?.();
+    return error;
+  }
+
   async function request<T>(path: string, init: RequestInit = {}): Promise<ApiSuccess<T>> {
     const headers = new Headers(init.headers);
     headers.set("accept", "application/json");
@@ -1388,17 +1409,26 @@ export function createDibaoApi(fetcher: ApiFetch = fetch) {
       credentials: init.credentials ?? "same-origin",
       headers
     });
+    const trace = gateTrace(init.signal);
+    if (trace) {
+      init.signal?.throwIfAborted();
+      trace("headers", response.status);
+      // Gateway error pages aren't Dibao responses. Don't wait on their HTML
+      // and turn a known HTTP 525 into a generic body timeout.
+      if (response.status === 525) {
+        trace("bodySkipped", 525);
+        void response.body?.cancel().catch(() => undefined);
+        throw failure(path, 525, null);
+      }
+    }
     const payload = await readJson(response);
+    if (trace) {
+      init.signal?.throwIfAborted();
+      trace("body", response.status);
+    }
 
     if (!response.ok) {
-      const apiError = isApiErrorPayload(payload) ? payload.error : null;
-      throw new ApiRequestError(
-        response.status,
-        apiError?.code ?? "INTERNAL_ERROR",
-        apiError?.message ?? "",
-        apiError?.details,
-        Boolean(apiError?.message)
-      );
+      throw failure(path, response.status, payload);
     }
 
     if (isApiErrorPayload(payload)) {
@@ -1422,14 +1452,7 @@ export function createDibaoApi(fetcher: ApiFetch = fetch) {
 
     if (!response.ok) {
       const payload = parseJsonText(text);
-      const apiError = isApiErrorPayload(payload) ? payload.error : null;
-      throw new ApiRequestError(
-        response.status,
-        apiError?.code ?? "INTERNAL_ERROR",
-        apiError?.message ?? "",
-        apiError?.details,
-        Boolean(apiError?.message)
-      );
+      throw failure(path, response.status, payload);
     }
 
     return text;
@@ -1491,8 +1514,9 @@ export function createDibaoApi(fetcher: ApiFetch = fetch) {
       ).data;
     },
 
-    async getSetupStatus(signal?: AbortSignal): Promise<SetupStatus> {
-      return (await request<SetupStatus>("/api/setup/status", { signal })).data;
+    async getSetupStatus(signal?: AbortSignal, includeSettings = false): Promise<SetupStatus & { settings?: AppSettings }> {
+      const path = includeSettings ? "/api/setup/status?includeSettings=true" : "/api/setup/status";
+      return (await request<SetupStatus & { settings?: AppSettings }>(path, { signal })).data;
     },
 
     async skipSetupSources(): Promise<SetupStatus> {
@@ -1868,11 +1892,11 @@ export function createDibaoApi(fetcher: ApiFetch = fetch) {
     },
 
     async getRecommendationInventory(
-      input: RecommendationInventoryInput = {}
+      input: RecommendationInventoryInput = {}, signal?: AbortSignal
     ): Promise<RecommendationInventory> {
       return (
         await request<RecommendationInventory>(
-          `/api/recommendation/inventory${recommendationInventoryQuery(input)}`
+          `/api/recommendation/inventory${recommendationInventoryQuery(input)}`, { signal }
         )
       ).data;
     },
@@ -2339,6 +2363,7 @@ export function createDibaoApi(fetcher: ApiFetch = fetch) {
     async getArticle(articleId: string, input: { signal?: AbortSignal } = {}): Promise<ArticleDetail> {
       return (
         await request<ArticleDetail>(`/api/articles/${encodeURIComponent(articleId)}`, {
+          priority: "high",
           signal: input.signal
         })
       ).data;
@@ -2468,6 +2493,7 @@ export function createDibaoApi(fetcher: ApiFetch = fetch) {
           `/api/articles/${encodeURIComponent(articleId)}/actions`,
           {
             method: "POST",
+            keepalive: input.type === "read_progress",
             body: JSON.stringify(input),
             signal: options.signal
           }
@@ -2539,10 +2565,13 @@ export function createDibaoApi(fetcher: ApiFetch = fetch) {
   };
 }
 
-export const dibaoApi = createDibaoApi();
+export const dibaoApi = createDibaoApi(fetch, () => {
+  if (typeof window !== "undefined") window.dispatchEvent(new Event("dibao:session-challenge"));
+});
 
 export function userMessageForError(error: unknown, messages: ApiErrorMessages): string {
   if (error instanceof ApiRequestError) {
+    if (isSessionChallenge(error)) return messages.signInRequired;
     if (error.code === "DATABASE_BUSY") {
       return messages.databaseBusy;
     }

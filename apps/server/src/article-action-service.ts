@@ -48,10 +48,13 @@ export class ArticleActionService {
   }
 
   record(input: RecordArticleActionServiceInput): RecordArticleActionResult {
+    const readLaterRemovalAt = isReadCompleteAction(input) && this.options.removeReadLaterOnReadComplete
+      ? () => this.options.removeReadLaterOnReadComplete?.() ? this.now() : undefined
+      : undefined;
     const result = this.options.actions.record({
       ...input,
       now: this.now()
-    });
+    }, readLaterRemovalAt);
 
     if (!result) {
       throw new ArticleActionServiceError(404, "NOT_FOUND", "Article not found");
@@ -59,21 +62,6 @@ export class ArticleActionService {
 
     if (result.deduplicated) {
       return result;
-    }
-
-    let finalResult = result;
-    if (
-      result.state.readLater &&
-      isReadCompleteAction(input) &&
-      this.options.removeReadLaterOnReadComplete?.()
-    ) {
-      const nextState = this.options.actions.clearReadLater(input.articleId, this.now());
-      if (nextState) {
-        finalResult = {
-          ...result,
-          state: nextState
-        };
-      }
     }
 
     this.deferPostActionWork(() => {
@@ -98,7 +86,7 @@ export class ArticleActionService {
       });
     });
 
-    return finalResult;
+    return result;
   }
 
   recordMany(inputs: RecordArticleActionServiceInput[]): Array<RecordArticleActionResult | null> {

@@ -994,21 +994,25 @@ export class PluginService {
             ? existing.status
             : "installed"
           : "incompatible";
-        const install = this.options.plugins.upsertInstall({
-          id: manifest.id,
-          version: manifest.version,
-          sourceType: "official",
-          packagePath,
-          dataPath: join(this.pluginRuntimeDataDir, manifest.id),
-          manifestJson: JSON.stringify(manifest),
-          status,
-          official: true,
-          bundled: true,
-          trustLevel: "official",
-          lastError: compatibility.ok ? (status === "failed" ? existing?.lastError ?? null : null) : compatibility.reason,
-          now: this.now()
-        });
-        this.options.plugins.grantCapabilities(manifest.id, manifest.capabilities, this.now());
+        // Startup reads also reconcile the catalog. Compare the actual install
+        // and grants independently, including repairs made by another process.
+        const dataPath = join(this.pluginRuntimeDataDir, manifest.id);
+        const manifestJson = JSON.stringify(manifest);
+        const lastError = compatibility.ok ? (status === "failed" ? existing?.lastError ?? null : null) : compatibility.reason;
+        if (!existing || existing.version !== manifest.version || existing.sourceType !== "official" ||
+            existing.sourceUrl !== null || existing.updateUrl !== null || existing.packagePath !== packagePath ||
+            existing.dataPath !== dataPath || existing.manifestJson !== manifestJson || existing.status !== status ||
+            !existing.official || !existing.bundled || existing.trustLevel !== "official" || existing.lastError !== lastError) {
+          this.options.plugins.upsertInstall({
+            id: manifest.id, version: manifest.version, sourceType: "official", packagePath, dataPath,
+            manifestJson, status, official: true, bundled: true, trustLevel: "official", lastError, now: this.now()
+          });
+        }
+        const grants = this.options.plugins.listCapabilityGrants(manifest.id);
+        const expected = new Set<string>(manifest.capabilities);
+        if (grants.length !== expected.size || grants.some((grant) => !expected.has(grant))) {
+          this.options.plugins.grantCapabilities(manifest.id, manifest.capabilities, this.now());
+        }
         if (existingTransientFailed && typeof existing.lastError === "string") {
           this.recordOfficialPluginRuntimeError(manifest.id, "catalog:reconcile", existing.lastError);
         }

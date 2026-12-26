@@ -24,8 +24,9 @@ type JobDbRow = {
 };
 
 export interface JobRepository {
+  advanceQueued(id: string, runAfter: number, now: number): JobRow | null;
   claimById(id: string, now: number): JobRow | null;
-  claimNextDue(now: number): JobRow | null;
+  claimNextDue(now: number, type?: JobType): JobRow | null;
   countByTypeAndStatus(type: JobType, status: JobStatus): number;
   deleteFinishedBefore(input: { cutoff: number; limit?: number }): number;
   enqueue(input: EnqueueJobInput): JobRow;
@@ -44,6 +45,31 @@ export interface JobRepository {
 
 export class SqliteJobRepository implements JobRepository {
   constructor(private readonly db: DibaoDatabase) {}
+
+  advanceQueued(id: string, runAfter: number, now: number): JobRow | null {
+    // Neither failure backoff nor the foreground gate is a coalescing delay.
+    this.db.prepare(`update jobs set run_after = ?, updated_at = ?
+      where id = ? and status = 'queued' and attempts = 0 and error is null and run_after > ?`)
+      .run(runAfter, now, id, runAfter);
+    return this.findById(id);
+  }
+
+  mergeVectorRank(id: string, priority: number, due: number, now: number): JobRow | null {
+    // A successful write can advance a quiet-window deferral, never a failed
+    // attempt. Keep the original age and let the runner recheck activity.
+    this.db.prepare(`update jobs set priority = ?, run_after = min(run_after, ?), updated_at = ?
+      where id = ? and type = 'ranking_recalculate' and status = 'queued' and attempts = 0
+        and (error is null or error = 'Deferred ranking_recalculate for foreground activity')
+        and priority < ?`).run(priority, due, now, id, priority);
+    return this.findById(id);
+  }
+
+  nextReaderJobAt(): number | undefined {
+    return this.db.prepare(`select run_after from jobs
+      where status = 'queued' and attempts < max_attempts
+        and type in ('behavior_event_project', 'ranking_recalculate', 'embedding_generate')
+      order by run_after limit 1`).pluck().get() as number | undefined;
+  }
 
   claimById(id: string, now: number): JobRow | null {
     return this.db.transaction(() => {
@@ -110,21 +136,30 @@ export class SqliteJobRepository implements JobRepository {
     return result.changes;
   }
 
-  claimNextDue(now: number): JobRow | null {
+  claimNextDue(now: number, type?: JobType): JobRow | null {
+    const due = `status = 'queued' and run_after <= ? and attempts < max_attempts
+      ${type === undefined ? "" : "and type = ?"}`;
+    const params = type === undefined ? [now] : [now, type];
+    // Idle polls must not reserve the WAL writer. A positive probe is only a
+    // hint: select the actual winner afresh under the lock, so a concurrent
+    // HTTP commit cannot invalidate the snapshot between SELECT and UPDATE.
+    if (!this.db.prepare(`select 1 from jobs where ${due} limit 1`).get(...params)) return null;
     return this.db.transaction(() => {
       const candidate = this.db
         .prepare(
           `
             select id
             from jobs
-            where status = 'queued'
-              and run_after <= ?
-              and attempts < max_attempts
-            order by priority desc, run_after, created_at, id
+            where ${due}
+            -- A quiet-window deferral changes eligibility, not the original
+            -- place of an unattempted vector batch. Keep retry backoff intact.
+            order by ${type === undefined ? "priority desc, " : ""}
+              case when type = 'embedding_generate' and attempts = 0
+                   then created_at else run_after end, created_at, id
             limit 1
           `
         )
-        .get(now) as { id: string } | undefined;
+        .get(...params) as { id: string } | undefined;
 
       if (!candidate) {
         return null;
@@ -148,7 +183,7 @@ export class SqliteJobRepository implements JobRepository {
         .run(now, now, candidate.id);
 
       return this.findById(candidate.id);
-    })();
+    }).immediate();
   }
 
   enqueue(input: EnqueueJobInput): JobRow {

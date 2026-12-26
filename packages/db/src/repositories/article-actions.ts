@@ -43,21 +43,25 @@ type PreparedRecordArticleActionInput =
     Pick<RecordArticleActionInput, "progress" | "metadata">;
 
 export interface ArticleActionRepository {
-  clearReadLater(articleId: string, now: number): ArticleStateSnapshot | null;
-  record(input: RecordArticleActionInput): RecordArticleActionResult | null;
+  record(
+    input: RecordArticleActionInput,
+    readLaterRemovalAt?: () => number | undefined
+  ): RecordArticleActionResult | null;
   recordMany?(inputs: RecordArticleActionInput[]): Array<RecordArticleActionResult | null>;
 }
 
 export class SqliteArticleActionRepository implements ArticleActionRepository {
   private readonly recordTransaction: (
-    input: PreparedRecordArticleActionInput
+    input: PreparedRecordArticleActionInput,
+    readLaterRemovalAt?: () => number | undefined
   ) => RecordArticleActionResult | null;
+  private readonly recordImmediateTransaction: SqliteArticleActionRepository["recordTransaction"];
   private readonly recordManyTransaction: (
     inputs: PreparedRecordArticleActionInput[]
   ) => Array<RecordArticleActionResult | null>;
 
-  constructor(private readonly db: DibaoDatabase) {
-    this.recordTransaction = this.db.transaction((input) => {
+  constructor(private readonly db: DibaoDatabase, private readonly options: { online?: boolean } = {}) {
+    const record = this.db.transaction((input: PreparedRecordArticleActionInput, readLaterRemovalAt?: () => number | undefined) => {
       if (!this.articleExists(input.articleId)) {
         return null;
       }
@@ -83,22 +87,40 @@ export class SqliteArticleActionRepository implements ArticleActionRepository {
       this.updateInteractionProjection(input, eventWeight);
       this.applyStateChange(input);
 
-      return {
-        state: this.getState(input.articleId),
-        eventId: input.eventId
-      };
+      let state = this.getState(input.articleId);
+      // Consult the live preference only for a saved article, once this
+      // transaction owns the write lock. The callback must use this connection.
+      const removalAt = state.readLater ? readLaterRemovalAt?.() : undefined;
+      if (removalAt !== undefined) {
+        this.clearReadLater(input.articleId, removalAt);
+        state = this.getState(input.articleId);
+      }
+      return { state, eventId: input.eventId };
     });
+    this.recordTransaction = record;
+    this.recordImmediateTransaction = record.immediate;
     this.recordManyTransaction = this.db.transaction((inputs: PreparedRecordArticleActionInput[]) =>
       inputs.map((input) => this.recordTransaction(input))
     );
   }
 
-  record(input: RecordArticleActionInput): RecordArticleActionResult | null {
-    return this.recordTransaction({
+  // Reserve the writer before reading state. A deferred WAL transaction can
+  // lose its snapshot on upgrade even though busy_timeout is nonzero.
+  usesImmediateWrite(type: ArticleActionType): boolean {
+    return type === "read_progress" || (this.options.online === true &&
+      (type === "open" || type === "favorite" || type === "unfavorite"));
+  }
+
+  record(
+    input: RecordArticleActionInput,
+    readLaterRemovalAt?: () => number | undefined
+  ): RecordArticleActionResult | null {
+    const write = this.usesImmediateWrite(input.type) ? this.recordImmediateTransaction : this.recordTransaction;
+    return write({
       ...input,
       now: input.now ?? Date.now(),
       eventId: input.eventId ?? randomUUID()
-    });
+    }, readLaterRemovalAt);
   }
 
   recordMany(inputs: RecordArticleActionInput[]): Array<RecordArticleActionResult | null> {
@@ -111,12 +133,7 @@ export class SqliteArticleActionRepository implements ArticleActionRepository {
     );
   }
 
-  clearReadLater(articleId: string, now: number): ArticleStateSnapshot | null {
-    if (!this.articleExists(articleId)) {
-      return null;
-    }
-
-    this.ensureStateRow(articleId, now);
+  private clearReadLater(articleId: string, now: number): void {
     this.db
       .prepare(
         `
@@ -126,8 +143,6 @@ export class SqliteArticleActionRepository implements ArticleActionRepository {
         `
       )
       .run(now, articleId);
-
-    return this.getState(articleId);
   }
 
   private articleExists(articleId: string): boolean {
@@ -184,6 +199,21 @@ export class SqliteArticleActionRepository implements ArticleActionRepository {
       .run(articleId, now);
   }
 
+  // The caller already holds the writer. A worker may be processing a batch it
+  // read just before this transaction, so compare with the tail as well as the
+  // cursor. Preserve action/state timestamps and historical import semantics.
+  private onlineEventTime(input: PreparedRecordArticleActionInput): number {
+    if (!this.options.online) return input.now;
+    return this.db.prepare(`
+      with tail as (select created_at, id from behavior_events order by created_at desc, id desc limit 1),
+      watermark(t, id) as (
+        select created_at, id from tail union all
+        select last_created_at, last_event_id from behavior_projection_cursors where projector_id = 'profile'
+      )
+      select max(@now, coalesce(max(t + (id >= @eventId)), @now)) from watermark
+    `).pluck().get({ now: input.now, eventId: input.eventId }) as number;
+  }
+
   private insertBehaviorEvent(
     input: Required<Omit<RecordArticleActionInput, "progress" | "metadata">> &
       Pick<RecordArticleActionInput, "progress" | "metadata">,
@@ -209,7 +239,7 @@ export class SqliteArticleActionRepository implements ArticleActionRepository {
         input.type,
         eventWeight,
         serializeMetadata(input),
-        input.now
+        this.onlineEventTime(input)
       );
   }
 

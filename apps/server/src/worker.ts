@@ -58,6 +58,7 @@ process.removeListener("SIGINT", abortMigrationWait);
 
 const server = buildServer({
   backgroundJobs: true,
+  dedicatedBackgroundWorker: true,
   recordForegroundActivity: false,
   webDistDir: false,
   feedRefreshIntervalMs: parseOptionalPositiveInteger(process.env.DIBAO_FEED_REFRESH_INTERVAL_MS),

@@ -23,6 +23,7 @@ import {
   type UpsertArticleRankScoreInput
 } from "@dibao/db";
 import { FTRL_ACTIVE_ALPHA_CAP } from "./recommendation-maintenance-service.js";
+import { publishWindow } from "./reader-priority.js";
 
 export interface ArticleRankingRecalculator {
   recalculateArticle(articleId: string): number;
@@ -114,6 +115,7 @@ export type RecommendationRankingServiceOptions = {
   embeddings?: Pick<EmbeddingRepository, "findActiveProviderWithIndex">;
   profiles?: Pick<ProfileRepository, "listClusters">;
   rankings: RankingRepository;
+  workerReaderMarker?: string;
   getRankingSettings?: () => RankingSettingsSnapshot;
   shouldPause?: (checkpoint: {
     processed: number;
@@ -705,27 +707,37 @@ export class RecommendationRankingService implements ArticleRankingRecalculator 
     rankScores: UpsertArticleRankScoreInput[];
     explanations: UpsertArticleRankExplanationInput[];
   }): void {
-    const write = () => {
+    const write = (check: () => void) => {
+      let rows = 0;
+      check();
       if (input.rankContext) {
         this.options.rankings.upsertRankContext(input.rankContext);
       }
+      if (this.options.workerReaderMarker && this.options.db && this.options.rankings.writeRankRows) {
+        this.options.rankings.writeRankRows(input.baseScores, input.rankScores, input.explanations, check);
+        return;
+      }
       for (const score of input.baseScores) {
         this.options.rankings.upsertBaseScore(score);
+        if (++rows % 16 === 0) check();
       }
       for (const score of input.rankScores) {
         this.options.rankings.upsertScore(score);
+        if (++rows % 16 === 0) check();
       }
       for (const explanation of input.explanations) {
         this.options.rankings.upsertExplanation(explanation);
+        if (++rows % 16 === 0) check();
       }
+      check();
     };
 
     if (this.options.db) {
-      this.options.db.transaction(write)();
+      publishWindow(this.options.db, this.options.workerReaderMarker, write);
       return;
     }
 
-    write();
+    write(() => {});
   }
 
   private pauseDecision(
@@ -776,7 +788,7 @@ export class RecommendationRankingService implements ArticleRankingRecalculator 
       and not (
         exists (
           select 1
-          from behavior_events ignored
+          from behavior_events ignored indexed by idx_behavior_events_article_id
           where ignored.article_id = a.id
             and ignored.event_type = 'impression'
             and ignored.event_weight < 0
@@ -795,8 +807,8 @@ export class RecommendationRankingService implements ArticleRankingRecalculator 
         .prepare(
           `
             select a.id as articleId
-            from articles a
-            join feeds f on f.id = a.feed_id
+            from articles a indexed by idx_reader_time
+            cross join feeds f on f.id = a.feed_id
             left join article_states s on s.article_id = a.id
             left join article_embeddings ae
               on ae.article_id = a.id
@@ -822,8 +834,8 @@ export class RecommendationRankingService implements ArticleRankingRecalculator 
         .prepare(
           `
             select a.id as articleId
-            from articles a
-            join feeds f on f.id = a.feed_id
+            from articles a indexed by idx_reader_time
+            cross join feeds f on f.id = a.feed_id
             left join article_states s on s.article_id = a.id
             where ${eligibleWhere}
               and coalesce(a.published_at, a.discovered_at) >= ?
@@ -912,9 +924,9 @@ export class RecommendationRankingService implements ArticleRankingRecalculator 
           select
             a.id as articleId,
             ae.vector_blob as vectorBlob
-          from articles a
-          join feeds f on f.id = a.feed_id
-          join article_embeddings ae
+          from articles a indexed by idx_reader_time
+          cross join feeds f on f.id = a.feed_id
+          cross join article_embeddings ae
             on ae.article_id = a.id
            and ae.embedding_index_id = ?
           left join article_states s on s.article_id = a.id
@@ -953,8 +965,8 @@ export class RecommendationRankingService implements ArticleRankingRecalculator 
       .prepare(
         `
           select a.id as articleId
-          from articles a
-          join feeds f on f.id = a.feed_id
+          from articles a indexed by idx_reader_time
+          cross join feeds f on f.id = a.feed_id
           left join article_states s on s.article_id = a.id
           left join article_behavior_summaries abs on abs.article_id = a.id
           where a.deleted_at is null
@@ -1059,7 +1071,11 @@ export class RecommendationRankingService implements ArticleRankingRecalculator 
             select article_id as articleId, bm25(article_fts, 5.0, 2.0, 0.6) as rank
             from article_fts
             where article_fts match ?
-              and article_id in (${ids.map(() => "?").join(", ")})
+              -- Filter the MATCH postings before reading stored document text.
+              -- Unary + keeps a single MATCH instead of one per candidate.
+              and +rowid in (
+                select id from article_fts_content where c0 in (${ids.map(() => "?").join(", ")})
+              )
             order by rank
           `
         )

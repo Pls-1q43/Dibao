@@ -64,6 +64,7 @@ export type OfflineProfileRecord = {
   lastConnectedAt: number | null;
   updatedAt: number;
   cacheGeneration?: string;
+  progressScope?: string;
 };
 
 export type OfflineSnapshotRecord = {
@@ -326,6 +327,8 @@ export async function rememberOfflineSession(username: string): Promise<OfflineP
       updatedAt: Date.now(),
       cacheGeneration: createClientActionId()
     };
+    // Local and per profile; unlike the image cache generation this survives a refresh.
+    profile.progressScope ??= createClientActionId();
     profile.updatedAt = Date.now();
     transaction.objectStore(PROFILES_STORE).put(profile);
     transaction.objectStore(META_STORE).put({ key: lastScopeKey(origin), value: scopeKey } satisfies MetaRecord);
@@ -335,7 +338,7 @@ export async function rememberOfflineSession(username: string): Promise<OfflineP
   return profile;
 }
 
-export async function readOfflineBootstrap(): Promise<{
+export async function readOfflineBootstrap(expectedScope?: string | null): Promise<{
   profile: OfflineProfileRecord;
   snapshot: OfflineSnapshotRecord | null;
 } | null> {
@@ -344,7 +347,7 @@ export async function readOfflineBootstrap(): Promise<{
   }
   const origin = window.location.origin;
   const meta = await getRecord<MetaRecord>(META_STORE, lastScopeKey(origin));
-  if (!meta) {
+  if (!meta || (expectedScope && meta.value !== expectedScope)) {
     return null;
   }
   if (await isOfflineScopeRevoked(meta.value)) {
@@ -713,6 +716,26 @@ export async function retryFailedOfflineActions(scopeKey: string): Promise<void>
 }
 
 export async function getOfflineCacheSummary(scopeKey: string): Promise<OfflineCacheSummary> {
+  return (await readOfflineCacheCounts(scopeKey)).measure();
+}
+
+// No startup count yet: only check the current snapshot, not other accounts, actions or quota.
+export async function readOfflineAvailableCount(snapshot: OfflineSnapshotRecord): Promise<number> {
+  const database = await openOfflineDatabase();
+  const transaction = database.transaction(ARTICLES_STORE, "readonly");
+  const store = transaction.objectStore(ARTICLES_STORE);
+  const checks = uniqueManifestArticles(snapshot).map(async ({ article }) => {
+    const record = await requestResult<OfflineArticleRecord | undefined>(
+      store.get(articleKey(snapshot.scopeKey, article.id))
+    );
+    return record?.scopeKey === snapshot.scopeKey && hasReadableArticle(record.detail);
+  });
+  const [readable] = await Promise.all([Promise.all(checks), transactionDone(transaction)]);
+  return readable.filter(Boolean).length;
+}
+
+// Availability and pending actions affect login and logout. Cache sizes don't.
+export async function readOfflineCacheCounts(scopeKey: string) {
   const profile = await readOfflineProfile(scopeKey);
   const snapshot = profile?.activeSnapshotId
     ? await getRecord<OfflineSnapshotRecord>(
@@ -720,10 +743,9 @@ export async function getOfflineCacheSummary(scopeKey: string): Promise<OfflineC
         snapshotKey(scopeKey, profile.activeSnapshotId)
       )
     : null;
-  const [actions, articles, imageBytes] = await Promise.all([
+  const [actions, articles] = await Promise.all([
     listScopeRecords<OfflineActionRecord>(ACTIONS_STORE, scopeKey),
-    listScopeRecords<OfflineArticleRecord>(ARTICLES_STORE, scopeKey),
-    estimateArticleImageBytes(scopeKey)
+    listScopeRecords<OfflineArticleRecord>(ARTICLES_STORE, scopeKey)
   ]);
   const cachedIds = new Set(articles.filter((article) => hasReadableArticle(article.detail))
     .map((article) => article.articleId));
@@ -732,9 +754,7 @@ export async function getOfflineCacheSummary(scopeKey: string): Promise<OfflineC
   const availableIds = snapshot
     ? new Set(availableRefs(uniqueManifestArticles(snapshot)).map((ref) => ref.article.id))
     : new Set<string>();
-  const estimate = await storageEstimate();
-  const bodyBytes = estimateJsonBytes({ profile, snapshot, articles, actions });
-  return {
+  const summary: OfflineCacheSummary = {
     targetCount: profile?.deviceSettings.recommendedTarget ?? DEFAULT_OFFLINE_RECOMMENDED_TARGET,
     availableCount: availableIds.size,
     recommendedCount: availableRefs(snapshot?.recommended).length,
@@ -743,11 +763,17 @@ export async function getOfflineCacheSummary(scopeKey: string): Promise<OfflineC
     pendingActionCount: actions.filter((action) => action.status !== "failed").length,
     failedActionCount: actions.filter((action) => action.status === "failed").length,
     generatedAt: snapshot?.generatedAt ?? null,
-    usageBytes: estimate.usage,
-    bodyBytes,
-    imageBytes,
-    quotaBytes: estimate.quota,
-    persisted: estimate.persisted
+    usageBytes: null, bodyBytes: null, imageBytes: null, quotaBytes: null, persisted: null
+  };
+  return {
+    summary,
+    async measure(): Promise<OfflineCacheSummary> {
+      const [imageBytes, estimate] = await Promise.all([estimateArticleImageBytes(scopeKey), storageEstimate()]);
+      return {
+        ...summary, imageBytes, usageBytes: estimate.usage, quotaBytes: estimate.quota,
+        persisted: estimate.persisted, bodyBytes: estimateJsonBytes({ profile, snapshot, articles, actions })
+      };
+    }
   };
 }
 

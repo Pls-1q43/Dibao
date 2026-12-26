@@ -1,4 +1,5 @@
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { gzipSync } from "node:zlib";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import react from "@vitejs/plugin-react";
@@ -140,10 +141,32 @@ export default defineConfig({
     })
   },
   build: {
-    sourcemap: sentrySourceMapsEnabled
+    sourcemap: sentrySourceMapsEnabled,
+    // Co-locate the existing eager reader dependencies rather than opening a
+    // separate HTTP/1 socket for every shared module. Keep lazy routes lazy.
+    rolldownOptions: {
+      output: {
+        codeSplitting: {
+          groups: [{ name: "reader", test: /[\\/]src[\\/]main\.tsx$/, includeDependenciesRecursively: true }]
+        }
+      }
+    }
   },
   plugins: [
     react(),
+    {
+      name: "dibao-reader-transfer",
+      apply: "build",
+      writeBundle(options, bundle) {
+        if (!options.dir) return;
+        for (const file of Object.keys(bundle)) {
+          if (!/^assets\/[^/]+\.(js|css)$/.test(file)) continue;
+          const path = resolve(options.dir, file);
+          const bytes = readFileSync(path);
+          if (bytes.length >= 4096) writeFileSync(`${path}.gz`, gzipSync(bytes));
+        }
+      }
+    },
     {
       name: "dibao-offline-build-assets",
       apply: "build",

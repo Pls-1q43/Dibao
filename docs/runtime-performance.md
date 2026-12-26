@@ -32,7 +32,7 @@ Docker 默认由 Web 进程服务用户请求，独立 worker 进程执行后台
 
 Web 进程会把用户前台活动写入 `foreground-activity.json`。活动包括静态应用资源、文章、reader、recommendation、feeds、plugins、settings，以及认证相关路径 `/api/auth/session`、`/api/auth/login`、`/api/auth/setup`、`/api/auth/password`。
 
-worker 在运行可延后的任务前会读取该信号。如果仍在 quiet window 内，`JobRunner.beforeRun` 会把任务 defer 到窗口结束，而不是立刻执行。这样用户正在打开页面或登录时，feed refresh、embedding、profile event、ranking recalculation、retention cleanup、vector rebuild、推荐维护和相关插件任务不会抢占前台体验。
+运行可延后的任务前，JobRunner 会读取该信号，通常把任务延期到静默窗口结束。持续有前台活动时，**只有独立 worker** 允许已入队满 2 分钟的订阅刷新和推荐排序在静默窗口内执行；HTTP 进程和单进程模式不放宽该限制，其他后台维护仍按原规则延期。按任务创建时间计龄。满 2 分钟只表示不再因前台活动继续延期，不保证此时一定开始或完成；停机、启动等待、重试和在跑任务仍会影响实际时点。
 
 相关实现：
 
@@ -44,7 +44,7 @@ worker 在运行可延后的任务前会读取该信号。如果仍在 quiet win
 
 ### JobRunner drain 上限和事件循环让步
 
-`JobRunner.drainDue()` 每轮最多处理 `maxJobsPerDrain` 个 due jobs，Docker worker 默认 `5`。每完成一个 job 会 `setImmediate` 让出事件循环，避免单轮 drain 无限吞掉 CPU 和 Node event loop。
+`JobRunner.drainDue()` 每轮最多处理 `maxJobsPerDrain` 个 due jobs，Docker worker 默认 `5`。每次处理后会 `setImmediate` 让出事件循环。连续领取 4 个普通任务后，下次优先领取已到期的排序任务；没到期的排序不会占位。计数跨轮保留，排序任务仍按原有低优先级排队，不会以全局提权反过来压住刷新。这个规则限制的是到期任务被其他领取越过的次数，不是墙钟 SLA。
 
 如果插件 job handler 不可用，插件 job 会 defer，而不是永久失败；如果 job handler 抛出 `DeferredJobRun`，job 会按指定时间继续。普通临时错误走 retry delay，永久错误才终止。
 
@@ -62,23 +62,17 @@ worker 在运行可延后的任务前会读取该信号。如果仍在 quiet win
 - `apps/server/src/background-write-coordinator.ts`
 - `jobs.backgroundWrite` log route
 
-### 推荐重算分块、自适应和暂停
+### 推荐排序与前台隔离
 
-全量 `ranking_recalculate` 不再一次性扫完整库。当前机制是：
+常规 `ranking_recalculate` 合并重复请求，只刷新当前推荐窗口：先按现有规则召回候选，再统一排序发布，不逐批替换整库排名。窗口候选最多 800 篇（必选最多 300 篇，其余最多 500 篇）。它在后台进程读取已有向量，不调用 embedding provider、不改变候选或打分规则；读者仍从已写入的排名窗口读取结果。SQLite 写入仍有竞争可能，不把进程隔离当作延迟保证。
 
-- 默认 chunk size 为 `10`，最大 `200`，每个全量 chunk 之间默认延迟 `5s`。
-- 目标 chunk 时间预算为 `500ms`。
-- 如果 chunk 明显超过预算，下一个 chunk limit 会缩小；如果远低于预算，会逐步放大。
-- ranking service 在候选查询、聚类向量、recent intent、lexical/duplicate/source features 和逐篇打分阶段检查时间预算。
-- 如果前台活动恢复，或者时间预算耗尽，chunk 会在安全 cursor 处暂停，返回 `pauseReason: "foreground"` 或 `"time_budget"`，再由 job service 重新入队。
-- 如果 foreground 在写回前出现，已有测试覆盖“不提交、不推进 cursor”的场景，避免半批数据落库后和旧 rank context 混用。
+底层另有分页排序接口，在候选查询、特征和打分阶段检查时间预算，并可在前台活跃时暂停；暂停不前移未写入的游标。它不是常规队列里 `ranking_recalculate` 的执行路径。
 
 相关实现：
 
 - `apps/server/src/ranking-job-service.ts`
 - `apps/server/src/ranking-service.ts`
-- `RANKING_RECALCULATE_TARGET_CHUNK_MS`
-- `DIBAO_RANKING_TARGET_CHUNK_MS`
+- `DIBAO_RANKING_TARGET_CHUNK_MS`（仅分页接口的时间预算）
 
 ### 登录和 session 对 SQLite busy 的降级
 

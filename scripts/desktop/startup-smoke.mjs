@@ -123,10 +123,21 @@ try {
   if (process.platform === "win32") assert(registrations.every(item => item.args?.includes("--dibao-background")), "Windows registration omitted the background argument");
   await startup.locator("xpath=..").scrollIntoViewIfNeeded();
   await page.screenshot({ path: join(output, "settings.png") });
-  await electron.evaluate(({ app }) => { app.setLoginItemSettings = () => { throw new Error("Simulated denied login registration"); }; });
-  await startup.check();
-  await expect(page.getByRole("alert").filter({ hasText: "启动设置未能保存" })).toBeVisible();
+  await electron.evaluate(({ app }) => {
+    app.setLoginItemSettings = settings => {
+      globalThis.__loginRegistrations.push(settings);
+      throw new Error("Simulated denied login registration");
+    };
+  });
+  const denied = page.getByRole("alert").filter({ hasText: "启动设置未能保存" });
+  await expect(denied).toHaveCount(0);
+  // check() requires the box to stay checked, but a fast rejection already rolls it back.
+  await startup.click();
+  await expect(denied).toBeVisible();
   await expect(startup).not.toBeChecked(); await expect(startup).toBeEnabled();
+  const attempts = await electron.evaluate(() => globalThis.__loginRegistrations);
+  assert(attempts.length === 3 && attempts[2].openAtLogin === true, "Expected one rejected login registration");
+  assert(await page.evaluate(() => window.dibaoDesktop.getRuntime().then(info => info.autoLaunch === false)), "Denied startup change was persisted");
   await page.screenshot({ path: join(output, "startup-error.png") });
   closing = true; await closeTestApplication(electron); electron = null;
 

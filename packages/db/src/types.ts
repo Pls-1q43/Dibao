@@ -508,6 +508,7 @@ export type ArticleScope =
   | {
       type: "search";
       query: string;
+      searchScope?: ArticleSearchInput["scope"];
       feedId?: string;
       folderId?: string;
       from?: number;
@@ -1034,6 +1035,7 @@ export type RecommendedArticleSessionInventory = {
 };
 
 export type CreateRecommendedArticleSessionInput = ArticleListInput & {
+  markSessionStage?: (stage: "window" | "candidates" | "prepare" | "tx" | "cleanup" | "checkWindow" | "reselect" | "header" | "items" | "commit" | "committed") => void;
   id: string;
   rankContext: string;
   scopeKey: string;

@@ -180,9 +180,21 @@ for (const failure of ["expired", "account-changed", "sync-401"] as const) {
         }));
       }
       await context.setOffline(false);
-      await page.getByRole("button", { name: /查看离线阅读状态/ }).click();
-      await page.getByRole("button", { name: "退出离线模式" }).click();
+      // The online event checks the session before the user requests a sync.
+      if (failure === "expired") {
+        await expect(page.getByRole("button", { name: "继续离线阅读" })).toBeVisible();
+        expect(await readOfflineActionIds(page)).toEqual(queuedIds);
+        await page.getByRole("button", { name: "登录并恢复在线" }).click();
+      } else if (failure === "sync-401") {
+        await page.getByRole("button", { name: /查看离线阅读状态/ }).click();
+        await page.getByRole("button", { name: "退出离线模式" }).click();
+      }
       await expect(page.getByRole("heading", { name: "登录邸报" })).toBeVisible();
+      if (failure === "account-changed") {
+        await expect(page.getByText("请用原账号登录，待同步的操作仍保存在本机。")).toBeVisible();
+        await expect(page.getByRole("button", { name: "继续离线阅读" })).toHaveCount(0);
+        await expect(page.getByRole("link", { name: /E2E Article/ })).toHaveCount(0);
+      }
       await expect(page.getByTestId("reader-scroll-container")).toHaveCount(0);
       expect(await readOfflineActionIds(page)).toEqual(queuedIds);
       await page.unroute("**/api/auth/session");
@@ -298,6 +310,10 @@ test("mobile MVP reader smoke has visible controls and no horizontal overflow", 
   await page.getByRole("link", { name: /E2E Article Alpha/ }).click();
   await expect(page.getByRole("heading", { name: "E2E Article Alpha" })).toBeVisible();
   await expect(page.getByRole("button", { name: "返回列表" })).toBeVisible();
+  // Desktop immersive reading is desktop-only; mobile keeps its existing reader.
+  await expect(page.getByTestId("reader-enter-immersive")).toBeHidden();
+  await expect(page.getByTestId("reader-exit-immersive")).toHaveCount(0);
+  await expect(page.locator("main")).toHaveAttribute("data-immersive-reading", "false");
   const readerPanel = page.getByTestId("reader-scroll-container");
   await expect(readerPanel.getByRole("button", { name: "收藏这篇文章" }).first()).toBeVisible();
   await expect(
